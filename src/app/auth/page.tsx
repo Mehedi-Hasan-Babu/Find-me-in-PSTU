@@ -38,7 +38,7 @@ export default function AuthPage() {
           <span className="h-8 w-px bg-line" />
           <span className="grid h-12 w-12 flex-none place-items-center overflow-hidden rounded-full border border-line bg-white">
             <img
-              src="images/pstu-logo.png"
+              src="/images/pstu-logo.png"
               alt="Patuakhali Science and Technology University"
               className="h-11 w-11 object-contain"
             />
