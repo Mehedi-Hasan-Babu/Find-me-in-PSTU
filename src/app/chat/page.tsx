@@ -348,7 +348,7 @@ function Conversation({ relay }: { relay: Relay }) {
 function Splash() {
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center border-b-[6px] border-accent bg-card px-8 text-center">
-      <img src="/logo.svg" alt="Find me in PSTU" className="h-14 w-14 flex-none" />
+      <img src="/logo.png" alt="Find me in PSTU" className="h-14 w-14 flex-none" />
       <span className="mt-5 grid h-24 w-24 place-items-center overflow-hidden rounded-full border border-line bg-white">
         <img
           src="images/pstu-logo.png"

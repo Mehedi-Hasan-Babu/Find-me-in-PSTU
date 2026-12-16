@@ -34,7 +34,7 @@ export default function AuthPage() {
 
       <main className="mx-auto flex min-h-[calc(100dvh-3.5rem)] max-w-[26rem] flex-col justify-center px-4 py-12">
         <div className="flex items-center gap-3">
-          <img src="/logo.svg" alt="Find me in PSTU" className="h-[38px] w-[38px] flex-none" />
+          <img src="/logo.png" alt="Find me in PSTU" className="h-[38px] w-[38px] flex-none" />
           <span className="h-8 w-px bg-line" />
           <span className="grid h-12 w-12 flex-none place-items-center overflow-hidden rounded-full border border-line bg-white">
             <img

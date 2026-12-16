@@ -28,7 +28,7 @@ export function Header({ online }: { online: number }) {
     <header className="sticky top-0 z-40 border-b border-line bg-card">
       <div className="mx-auto flex h-14 max-w-[1400px] items-center gap-3 px-3 sm:px-4">
         <Link href="/" className="flex items-center gap-2.5">
-          <img src="/logo.svg" alt="Find me in PSTU" className="h-[30px] w-[30px] flex-none" />
+          <img src="/logo.png" alt="Find me in PSTU" className="h-[30px] w-[30px] flex-none" />
           <span className="leading-none">
             <Wordmark className="block text-[15.5px]" />
             <span className="mt-0.5 block text-[11.5px] text-faint">
