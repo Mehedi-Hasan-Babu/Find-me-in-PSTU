@@ -6,7 +6,7 @@
 # §"Why not Vercel"), so it needs ONE process that stays alive — not serverless.
 #
 #   docker build -t pstu-anon .
-#   docker run -p 3000:3000 -e DATABASE_URL=postgres://... -e AUTH_PEPPER=... pstu-anon
+#   docker run -p 3000:3000 -e AUTH_PEPPER=... pstu-anon
 
 # ── 1. dependencies ────────────────────────────────────────────────────────
 FROM node:22-alpine AS deps

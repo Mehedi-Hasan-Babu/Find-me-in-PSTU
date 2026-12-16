@@ -569,7 +569,7 @@ export function useRelay() {
   const demo = useCallback(() => post({ type: "demo" }), [post]);
   const skip = useCallback(() => post({ type: "next" }), [post]);
   const endChat = useCallback(() => post({ type: "end" }), [post]);
-  const report = useCallback((reason: string) => post({ type: "report", reason }), [post]);
+  const blockPartner = useCallback(() => post({ type: "block" }), [post]);
 
   const setFilter = useCallback(
     (filter: FilterMode) => {
@@ -627,7 +627,7 @@ export function useRelay() {
       transport,
       skip,
       endChat,
-      report,
+      blockPartner,
       setFilter,
       setShare,
       send,
@@ -638,7 +638,7 @@ export function useRelay() {
     }),
     [
       state, authenticate, findChat, cancelQueue, demo, reconnect, transport, skip, endChat,
-      report, setFilter, setShare, send, pingTyping, dismissNotice, clearError, logout,
+      blockPartner, setFilter, setShare, send, pingTyping, dismissNotice, clearError, logout,
     ],
   );
 }

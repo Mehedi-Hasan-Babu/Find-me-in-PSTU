@@ -47,11 +47,10 @@ and SSE, and a single 20 s long-poll is well inside its execution limits. Transp
 the issue. **Shared mutable state is.** No amount of `maxDuration` or `vercel.json` tuning
 fixes it.
 
-There is also a reason not to "fix" it by moving state to Postgres: this app's central
-promise — and the original requirement — is that **no message is ever written to disk**.
-Rooms are deleted from memory the moment a chat ends, and nothing survives. Backing rooms
-and transcripts with a database table on a third-party host would contradict the anonymity
-guarantee the product is built on.
+There is also a reason not to "fix" it by moving state to a database: this app's central
+promise is that **no user or chat data is persisted**. The app has no database connection:
+accounts, queues, blocklists, rooms and messages exist only in process memory. Rooms and
+pending message events are cleared as soon as either participant leaves.
 
 ### So where should it run?
 
@@ -60,9 +59,9 @@ a `Dockerfile` is included.
 
 | Host | How |
 | --- | --- |
-| **Railway** | New Project → Deploy from GitHub. Railway detects the `Dockerfile`. Add a Postgres plugin and set `DATABASE_URL` + `AUTH_PEPPER`. |
-| **Render** | New → Web Service → Docker. Add a managed Postgres instance. Set the two env vars. |
-| **Fly.io** | `fly launch` → `fly deploy`. Attach Fly Postgres: `fly postgres create && fly postgres attach`. |
+| **Railway** | New Project → Deploy from GitHub. Railway detects the `Dockerfile`. |
+| **Render** | New → Web Service → Docker. |
+| **Fly.io** | `fly launch` → `fly deploy`. |
 | **Google Cloud Run** | `gcloud run deploy --source .` — Cloud Run keeps a container instance warm and supports SSE. |
 | **VPS (Hetzner/DO)** | `docker build -t pstu-anon . && docker run -d -p 3000:3000 --env-file .env pstu-anon`, then put Caddy or nginx in front for TLS. |
 
@@ -79,8 +78,7 @@ npm run build && npm start
 
 | Key | Required | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | yes | Any Postgres 14+. Holds **only** roll-number hashes and abuse reports. |
-| `AUTH_PEPPER` | strongly recommended | Secret mixed into the roll-number SHA-256. `openssl rand -hex 32`. |
+| `AUTH_PEPPER` | no | Optional secret mixed into the in-memory roll-number hash. `openssl rand -hex 32`. |
 | `DEMO_FALLBACK_MS` | no | Queue wait before the demo partner joins. Default `4000`. |
 | `NEXT_OUTPUT` | no | Set to `standalone` by the Dockerfile. Leave unset otherwise. |
 
@@ -97,27 +95,14 @@ npm run build && npm start
 - **Idle reaping.** Some platforms recycle containers that look idle. The app sends an SSE
   heartbeat every 12 s and a background timer runs every 20 s, which is normally enough to
   look alive; a TCP-level keepalive on the platform side removes any doubt.
-- **Region.** Put the relay and the Postgres instance in the same region — the only database
-  traffic is a hash upsert on login and a report insert.
+- **Region.** Keep the app close to its users for lower latency.
 
 ### If you genuinely must use Vercel
 
-Then the relay has to become stateless, and that is a real migration, not a config change:
-
-1. **Presence + queue + rooms → Postgres**, with the FIFO queue drained via
-   `SELECT … FOR UPDATE SKIP LOCKED` so competing instances cannot pair the same two
-   students twice.
-2. **Cross-instance event delivery** via Postgres `LISTEN/NOTIFY` (one dedicated client per
-   instance, fanned out to its local SSE sockets) or a managed pub/sub layer such as
-   Upstash Redis, Pusher or Ably.
-3. **Message fan-out** moves to that same pub/sub layer, because rooms no longer live in
-   one process.
-4. Accept the trade-off above: chat content would pass through (or rest in) shared
-   infrastructure, weakening the "nothing on disk" guarantee.
-
-That is roughly a rewrite of `src/lib/relay.ts`. It is the right architecture for a
-large multi-region deployment — but for a single-university chat app, one small container
-is cheaper, simpler, faster, and more private.
+There is no database configuration required. The in-memory relay still cannot reliably
+coordinate across Vercel's independent serverless instances. Making it do so would require
+shared infrastructure and a redesign; this project intentionally keeps all user and chat
+state process-local and non-persistent.
 
 ---
 
@@ -128,7 +113,7 @@ is cheaper, simpler, faster, and more private.
 | Framework | Next.js 16 (App Router, Route Handlers, RSC where useful) |
 | Real-time | **Server-Sent Events** uplink + `POST` actions (no extra server process, no WS dependency) |
 | State engine | In-process singleton (`src/lib/relay.ts`) — presence, FIFO queue, ephemeral rooms |
-| Database | PostgreSQL + Drizzle ORM (aggregate eligibility + abuse reports only) |
+| Persistence | None — user and chat state is volatile process memory |
 | Styling | Tailwind v4 tokens driven by CSS custom properties (dark ⇄ light) |
 | Icons / motion | `lucide-react`; motion is plain CSS only — no animation library ships |
 
@@ -167,8 +152,6 @@ If you later move to a custom server, `src/lib/relay.ts` is transport-agnostic �
 
 ```bash
 npm install
-# .env must contain DATABASE_URL (the template ships one for local Postgres)
-npm run db:push        # npx drizzle-kit push  — creates verified_students + reports
 npm run dev            # http://localhost:3000
 ```
 
@@ -193,7 +176,7 @@ Three ways to test:
 
 | How | What to do |
 | --- | --- |
-| **Solo, zero clicks** | Press **Find a chat**. Alone, you land in a room with a demo partner after ~4s — typing indicator, replies, `delivered`/`read` ticks, Next / End / Report, the 500-char counter, icebreaker chips. All through the real engine and the real SSE stream. |
+| **Solo, zero clicks** | Press **Find a chat**. Alone, you land in a room with a demo partner after ~4s — typing indicator, replies, `delivered`/`read` ticks, Next / End / Block, the 500-char counter, icebreaker chips. All through the real engine and the real SSE stream. |
 | **Solo, on demand** | **Practice with a demo partner** pairs immediately, without entering the queue. |
 | **Two real clients** | Press **Open a 2nd window**. It opens `/auth?roll=…&auto=1`, which pre-fills and auto-submits a roll derived from your *own* session code but a **different faculty** — so it is always a valid, always-distinct second student. Press **Find a chat** in both windows. |
 | **Two devices** | Same thing over the network — the SSE uplink is one long-lived `GET`. |
@@ -211,8 +194,7 @@ button instead of a silently disabled one.
 
 | Key | Required | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | yes | Postgres connection string (Drizzle) |
-| `AUTH_PEPPER` | recommended | Extra secret mixed into the roll-number SHA-256. Falls back to a dev default — **set it in production**. |
+| `AUTH_PEPPER` | no | Optional secret mixed into the in-memory roll-number SHA-256. |
 
 ---
 
@@ -225,7 +207,7 @@ src/
 │  ├─ relay.ts       ② Presence + FIFO matchmaking engine + ephemeral rooms
 │  └─ useRelay.ts     Client session: SSE uplink, reducer, all actions
 ├─ app/api/
-│  ├─ relay/route.ts        POST actions (auth, queue, message, typing, read, next, end, report)
+│  ├─ relay/route.ts        POST actions (auth, queue, message, typing, read, next, end, block)
 │  ├─ relay/stream/route.ts GET  SSE uplink (one long-lived connection per student)
 │  └─ presence/route.ts     GET  anonymous aggregate counters (usable pre-auth)
 ├─ components/
@@ -234,7 +216,6 @@ src/
 │  ├─ page.tsx        ① Intro — what the app is, one button
 │  ├─ auth/page.tsx   ② Roll number + faculty only, with the live decode line
 │  └─ chat/page.tsx   ③ Lobby → 1-on-1 chat box (queue, messages, composer)
-└─ db/schema.ts       verified_students (roll hash only) + reports
 ```
 
 ### Pages
@@ -286,9 +267,10 @@ Faculty of Computer Science and Engineering — but you selected 01 — Faculty 
 ### Hashing
 
 `SHA-256( AUTH_PEPPER + "::" + roll )` is computed **server-side only**. The raw roll is
-sent once over the auth exchange, validated, hashed, and never persisted or rendered in any
-chat payload. Chat partners receive only `alias` + `anonId`, and faculty/session only if
-**both** sides flip the "reveal" switch (default: off).
+sent once over the auth exchange, validated, hashed, and kept only in the active in-memory
+session. It is never persisted or rendered in any chat payload. Chat partners receive only
+`alias` + `anonId`, and faculty/session only if **both** sides flip the "reveal" switch
+(default: off).
 
 ---
 
@@ -300,8 +282,8 @@ chat payload. Chat partners receive only `alias` + `anonId`, and faculty/session
   sides' filters wins; `any` matches anything.
 * **Repeat avoidance** — a pair that just talked is deprioritised for 45 s, with a
   fallback pass so a two-student queue still matches.
-* **Blocklist** — reporting adds the partner's roll hash to a per-user block set and
-  permanently excludes them from future pairing.
+* **Blocklist** — blocking adds the partner's roll hash to a per-user in-memory set and
+  excludes them from future pairing during that session.
 * **Presence** — `online` = open SSE connections, `searching` = queue length, `chatting` =
   active rooms. Broadcast on every state change; `GET /api/presence` for pre-auth polling.
 * **Disconnect grace** — 8 s before a dropped uplink drops the user, so an EventSource
@@ -315,7 +297,7 @@ chat payload. Chat partners receive only `alias` + `anonId`, and faculty/session
 | --- | --- |
 | `Enter` | send message |
 | `Shift + Enter` | newline |
-| `Esc` | next partner (closes the report drawer first) |
+| `Esc` | next partner (closes the block panel first) |
 | — | 500-char cap with live counter, jump-to-latest pill, delivered/read ticks, typing indicator |
 
 States: `Authenticating → Lobby/Waiting → In Chat → Partner disconnected`, each with its
@@ -326,9 +308,16 @@ click away in the rail and persists to `localStorage`.
 
 ## 7. Privacy contract
 
-1. Roll numbers are stored **only** as salted SHA-256 digests.
-2. No message, alias, room or transcript is ever written to disk — rooms are deleted from
-   memory on `next` / `end` / `report` / `leave`, and the message ring buffer is cleared
-   with them.
-3. No avatars, display names, bios or follower graphs exist in the schema.
-4. Abuse reports reference hashes, never identities.
+1. The app has **no database** and performs no server-side persistent writes for user,
+   identity, report, room or message data.
+2. Roll numbers are validated and hashed server-side; hashes and session details live only
+   in the active process memory.
+3. Chat messages live only in the active room and clients' memory. When either participant
+   ends, skips, blocks or leaves, the room and pending message events are cleared and both
+   clients discard the transcript.
+4. Session tokens and display details are kept in browser `sessionStorage` for refresh
+   recovery and removed when the user ends the session. No chat messages are stored there.
+
+Earlier versions could write hashed roll numbers and abuse reports to a configured
+PostgreSQL database. This version no longer connects to a database and does not erase
+records created by earlier versions; remove any old database separately if it was used.

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { randomBytes } from "node:crypto";
-import { relay, hashRoll, touchStudent, type FilterMode } from "@/lib/relay";
+import { relay, hashRoll, type FilterMode } from "@/lib/relay";
 import { FACULTY_BY_CODE, validateRoll } from "@/lib/pstu";
 
 export const dynamic = "force-dynamic";
@@ -68,7 +68,6 @@ export async function POST(req: Request) {
 
     const { parsed } = result;
     const rollHash = hashRoll(parsed.digits);
-    touchStudent(rollHash, parsed.faculty, parsed.session, parsed.programme?.code);
 
     const { token, user } = relay.createSession({
       rollHash,
@@ -146,11 +145,11 @@ export async function POST(req: Request) {
     case "end":
       relay.endChat(user.id);
       return json({ ok: true });
-    case "report":
-      relay.report(user.id, typeof body.reason === "string" ? body.reason : "No reason given");
+    case "block":
+      relay.block(user.id);
       return json({ ok: true });
     case "leave":
-      relay.endChat(user.id);
+      relay.leave(user.id);
       return json({ ok: true });
     default:
       return json({ error: `Unknown action "${type}".` }, 400);

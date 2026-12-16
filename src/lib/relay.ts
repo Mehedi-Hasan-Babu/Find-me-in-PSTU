@@ -10,9 +10,6 @@
  * ─────────────────────────────────────────────────────────────────────────────
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { db } from "@/db";
-import { reports, verifiedStudents } from "@/db/schema";
-import { eq } from "drizzle-orm";
 
 export type FilterMode = "any" | "faculty" | "session";
 export type UserState = "lobby" | "queue" | "chat";
@@ -767,35 +764,21 @@ class Relay {
     this.broadcastPresence();
   }
 
-  report(userId: string, reason: string): void {
+  block(userId: string): void {
     const u = this.users.get(userId);
     if (!u) return;
     const ctx = this.roomOf(u);
-    const reportedHash = ctx ? ctx.partner.rollHash : null;
-    const room = ctx?.room.id ?? null;
-
-    // fire-and-forget: abuse reporting must never block the chat pipeline
-    db.insert(reports)
-      .values({
-        id: randomBytes(8).toString("hex"),
-        reporterHash: u.rollHash,
-        reportedHash,
-        room,
-        reason: reason.slice(0, 500),
-      })
-      .then(() => undefined)
-      .catch(() => undefined);
 
     if (ctx) {
       u.blocked.add(ctx.partner.rollHash);
-      this.release(u, "reported");
+      this.release(u, "blocked");
     }
     u.state = "lobby";
     this.emitTo(userId, { type: "state", state: "lobby" });
     this.emitTo(userId, {
       type: "notice",
-      title: "Report filed",
-      body: "Your report was recorded and you were returned to the lobby. That account can no longer be matched with you.",
+      title: "Partner blocked",
+      body: "You were returned to the lobby. This block lasts for your current session; no report or chat data was saved.",
     });
     this.broadcastPresence();
   }
@@ -808,6 +791,8 @@ class Relay {
       return;
     }
     const { room, partner } = ctx;
+    this.releaseTransport(u.id);
+    this.releaseTransport(partner.id);
     this.rooms.delete(room.id);
     room.messages.length = 0; // ephemeral: nothing survives the room
 
@@ -822,8 +807,8 @@ class Relay {
         ? "Partner skipped to a new chat."
         : reason === "ended"
           ? "Partner ended the chat."
-          : reason === "reported"
-            ? "Partner disconnected."
+          : reason === "blocked"
+            ? "Partner blocked you."
             : reason === "disconnected"
               ? "Partner lost connection."
               : "Partner reconnected.";
@@ -840,14 +825,28 @@ class Relay {
     const u = this.users.get(userId);
     if (!u) return;
     if (this.listeners.has(userId)) return;
+    this.removeUser(u, "disconnected");
+  }
+
+  /** End a session immediately instead of waiting for the disconnect grace period. */
+  leave(userId: string): void {
+    const u = this.users.get(userId);
+    if (!u) return;
+    this.removeUser(u, "ended");
+  }
+
+  private removeUser(u: User, reason: string): void {
+    const userId = u.id;
     this.releaseTransport(userId);
     this.queue = this.queue.filter((id) => id !== userId);
     this.clearFallback(u);
-    if (u.state === "chat") this.release(u, "disconnected");
+    if (u.state === "chat") this.release(u, reason);
     if (u.typingTimer) clearTimeout(u.typingTimer);
+    if (u.offlineTimer) clearTimeout(u.offlineTimer);
     this.users.delete(u.id);
     this.byToken.delete(u.token);
     this.listeners.delete(userId);
+    this.releaseTransport(userId);
     this.broadcastPresence();
   }
 
@@ -876,21 +875,4 @@ if (!g.__pstuRelayHeartbeat) {
 declare global {
   // eslint-disable-next-line no-var
   var __pstuRelayHeartbeat: ReturnType<typeof setInterval> | undefined;
-}
-
-/** Touch a verified student's record (fire and forget). */
-export function touchStudent(
-  rollHash: string,
-  faculty: string,
-  session: string,
-  programme?: string,
-): void {
-  db.insert(verifiedStudents)
-    .values({ rollHash, faculty, session, programme })
-    .onConflictDoUpdate({
-      target: verifiedStudents.rollHash,
-      set: { lastSeen: new Date(), faculty, session, programme },
-    })
-    .then(() => undefined)
-    .catch(() => undefined);
 }

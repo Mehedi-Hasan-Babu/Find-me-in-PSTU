@@ -29,14 +29,6 @@ const FILTERS: { key: FilterMode; label: string }[] = [
   { key: "session", label: "Same session" },
 ];
 
-const REASONS = [
-  "Harassment or abuse",
-  "Explicit content",
-  "Spam or advertising",
-  "Sharing identities",
-  "Something else",
-];
-
 const OPENERS = [
   "hi, which faculty are you?",
   "how's the semester going?",
@@ -114,10 +106,9 @@ function Row({ m }: { m: Msg }) {
 /* ── right pane: the conversation ─────────────────────────────────────── */
 
 function Conversation({ relay }: { relay: Relay }) {
-  const { state, send, skip, endChat, report, pingTyping, clearError } = relay;
+  const { state, send, skip, endChat, blockPartner, pingTyping, clearError } = relay;
   const [value, setValue] = useState("");
-  const [reportOpen, setReportOpen] = useState(false);
-  const [reason, setReason] = useState(REASONS[0]);
+  const [blockOpen, setBlockOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const [unread, setUnread] = useState(0);
 
@@ -162,12 +153,12 @@ function Conversation({ relay }: { relay: Relay }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
-      if (reportOpen) setReportOpen(false);
+      if (blockOpen) setBlockOpen(false);
       else skip();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [reportOpen, skip]);
+  }, [blockOpen, skip]);
 
   const submit = () => {
     const text = value.slice(0, MAX);
@@ -207,42 +198,34 @@ function Conversation({ relay }: { relay: Relay }) {
           <LogOut size={17} strokeWidth={1.9} />
         </button>
         <button
-          onClick={() => setReportOpen((v) => !v)}
-          className={`iconbtn ${reportOpen ? "text-bad" : ""}`}
-          title="Report partner"
-          aria-label="Report partner"
+          onClick={() => setBlockOpen((v) => !v)}
+          className={`iconbtn ${blockOpen ? "text-bad" : ""}`}
+          title="Block partner"
+          aria-label="Block partner"
         >
           <Flag size={16} strokeWidth={1.9} />
         </button>
       </div>
 
-      {/* report */}
-      {reportOpen && (
+      {/* block */}
+      {blockOpen && (
         <div className="flex flex-none flex-wrap items-end gap-3 border-b border-line bg-raised px-4 py-3">
           <div className="min-w-[12rem] flex-1">
-            <p className="label">Report &amp; block — identities stay hidden</p>
-            <select
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              className="input mt-2 py-2 text-[13.5px]"
-            >
-              {REASONS.map((r) => (
-                <option key={r} value={r}>
-                  {r}
-                </option>
-              ))}
-            </select>
+            <p className="label">Block this partner</p>
+            <p className="mt-1 text-[12px] text-muted">
+              This ends the chat and prevents another match during this session.
+            </p>
           </div>
           <button
             onClick={() => {
-              report(reason);
-              setReportOpen(false);
+              blockPartner();
+              setBlockOpen(false);
             }}
             className="btn btn-ghost border-bad text-bad"
           >
-            File report
+            Block and leave
           </button>
-          <button onClick={() => setReportOpen(false)} className="iconbtn" aria-label="Cancel">
+          <button onClick={() => setBlockOpen(false)} className="iconbtn" aria-label="Cancel">
             <X size={16} />
           </button>
         </div>
