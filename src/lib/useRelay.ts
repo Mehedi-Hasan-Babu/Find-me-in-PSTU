@@ -21,6 +21,7 @@ export interface Partner {
   alias: string;
   anonId: string;
   shared?: boolean;
+  isDemo?: boolean;
   faculty?: string;
   session?: string;
   programme?: string;

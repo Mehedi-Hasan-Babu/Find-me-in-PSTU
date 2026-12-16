@@ -56,19 +56,87 @@ interface User {
   typingTimer: ReturnType<typeof setTimeout> | null;
   offlineTimer: ReturnType<typeof setTimeout> | null;
   createdAt: number;
-  /** Simulated peer used by "test it alone" — never counted as a real student. */
+  /** Scripted demo partner—never counted as a real student. */
   isBot?: boolean;
 }
 
-/** Scripted lines for the solo test partner. */
-const BOT_LINES = [
-  "hi — I'm the test partner. Everything you send arrives here instantly.",
-  "nice. typing indicator, timestamps and read ticks are all live right now.",
-  "try a link, or a message right up against the 500 character limit.",
-  "Esc skips to the next partner, End drops you back in the lobby.",
-  "none of this is stored, so the transcript vanishes when you leave.",
-  "ok — open a second window with a different roll number to try a real match.",
+const DEMO_WELCOME =
+  "Hi! I'm the demo partner. I can answer common site questions using saved replies. What would you like to ask?";
+
+const DEMO_REPLY_RULES: { keywords: string[]; reply: string }[] = [
+  {
+    keywords: ["suicide", "kill myself", "self harm", "hurt myself", "আত্মহত্যা", "নিজেকে আঘাত"],
+    reply:
+      "I'm sorry you're going through this. I'm only a demo and can't provide emergency support. If you're in immediate danger, contact Bangladesh emergency services at 999 or reach out to someone you trust nearby now.",
+  },
+  {
+    keywords: ["saved", "save", "stored", "store", "privacy", "history", "database", "data", "record", "delete", "সংরক্ষণ", "গোপন", "ডাটা", "তথ্য"],
+    reply:
+      "Chats are kept only in the active room's memory and cleared when the room ends. This app doesn't save chat transcripts in a database, and demo messages aren't sent to an AI provider.",
+  },
+  {
+    keywords: ["roll", "verify", "verification", "verified", "eligibility", "eligible", "রোল", "যাচাই", "ভেরিফাই"],
+    reply:
+      "Your roll number is used to verify PSTU eligibility and isn't shown to your chat partner. After verification, choose Find a chat to meet another verified student.",
+  },
+  {
+    keywords: ["end", "leave", "exit", "skip", "next", "block", "বের", "শেষ", "ব্লক"],
+    reply:
+      "Use End chat to return to the lobby, Next to leave this match and find another, or Block and leave to prevent another match with this partner during your session.",
+  },
+  {
+    keywords: ["demo", "ai", "openai", "bot", "human", "real", "robot", "who are you", "what are you", "are you ai", "মানুষ", "আসল", "ডেমো", "রোবট", "এআই"],
+    reply:
+      "This demo doesn't call an AI model or send messages to an AI provider. I'm a scripted demo partner, not a real student; I match messages to saved keywords and common questions.",
+  },
+  {
+    keywords: ["sad", "stress", "stressed", "worried", "lonely", "anxious", "upset", "depressed", "মন খারাপ", "চিন্তা", "একাকী", "দুশ্চিন্তা", "কষ্ট"],
+    reply:
+      "I'm sorry things feel difficult. I'm a simple demo, not a therapist, but you can talk with someone you trust. If you feel unsafe, please reach out to a trusted person nearby or emergency services.",
+  },
+  {
+    keywords: ["talk", "conversation", "just chat", "just talk", "কথা"],
+    reply:
+      "Sure, you can talk here. I'm a scripted demo, so my replies are limited, but I'll try to respond to common topics. What's on your mind?",
+  },
+  {
+    keywords: ["how are you", "how is your", "semester", "exam", "study", "পড়াশোনা", "সেমিস্টার", "পরীক্ষা"],
+    reply:
+      "I'm a scripted demo, so I don't have my own semester or exams—but I can still chat using saved replies. How are your studies going?",
+  },
+  {
+    keywords: ["find", "start", "match", "matching", "queue", "partner", "chat", "connect", "site", "website", "use", "কিভাবে", "কীভাবে", "খুঁজ", "ম্যাচ", "চ্যাট", "শুরু"],
+    reply:
+      "Choose Find a chat in the sidebar to match with another verified PSTU student. If nobody is waiting, a demo partner joins after a short wait.",
+  },
+  {
+    keywords: ["hello", "hi", "hey", "salam", "assalamu", "হ্যালো", "হাই", "সালাম"],
+    reply:
+      "Hi! I can answer common questions about finding a chat, roll verification, privacy, or leaving a conversation. What would you like to know?",
+  },
 ];
+
+function demoReply(message: string): string {
+  const normalized = message
+    .normalize("NFKC")
+    .toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = new Set(normalized.split(" "));
+
+  for (const rule of DEMO_REPLY_RULES) {
+    if (
+      rule.keywords.some((keyword) =>
+        keyword.includes(" ") ? normalized.includes(keyword) : words.has(keyword),
+      )
+    ) {
+      return rule.reply;
+    }
+  }
+
+  return "I couldn't match that to a saved question. Try asking about finding a chat, roll verification, privacy, or ending a conversation.";
+}
 
 interface Room {
   id: string;
@@ -356,6 +424,7 @@ class Relay {
     return {
       alias: p.alias,
       anonId: p.anonId,
+      isDemo: Boolean(p.isBot),
       ...(shared ? { faculty: p.faculty, session: p.session, programme: p.programme } : {}),
       shared,
     };
@@ -383,7 +452,7 @@ class Relay {
       u.queueSince = Date.now();
       if (!this.queue.includes(userId)) this.queue.push(userId);
       this.emitTo(userId, { type: "queue_joined", since: u.queueSince, filter });
-      // Nobody else in the line? Fall back to the scripted partner so the
+      // Nobody else in the line? Fall back to the scripted demo partner so the
       // primary button can never dead-end into an infinite spinner.
       this.armFallback(u);
     }
@@ -551,7 +620,7 @@ class Relay {
         type: "system",
         text:
           isDemo && u === human
-            ? "Demo partner joined — a scripted peer, so you can try the chat."
+            ? "Demo partner joined. It uses saved matching replies and isn't a real student."
             : "Partner connected — the line is open.",
       });
     }
@@ -600,8 +669,7 @@ class Relay {
     });
     this.emitTo(u.id, { type: "delivered", ids: [entry.id] });
     this.stopTyping(u.id);
-
-    if (ctx.partner.isBot) this.botSay(ctx.partner, u);
+    if (ctx.partner.isBot) this.botSay(ctx.partner, u, trimmed);
   }
 
   typing(userId: string): void {
@@ -654,8 +722,8 @@ class Relay {
   }
 
   /**
-   * Pair the student with a scripted partner so the whole chat experience can
-   * be exercised from a single browser window.
+   * Pair the student with a scripted demo partner so the chat can be tried from
+   * a single browser window.
    */
   demoMatch(userId: string): void {
     const u = this.users.get(userId);
@@ -692,10 +760,9 @@ class Relay {
     this.broadcastPresence();
   }
 
-  /* ── scripted partner ──────────────────────────────────────────────────── */
+  /* ── scripted demo partner ─────────────────────────────────────────────── */
 
   private botTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
-  private botTurn = new Map<string, number>();
 
   private armBot(bot: User, fn: () => void, delay: number): void {
     const list = this.botTimers.get(bot.id) ?? [];
@@ -714,11 +781,10 @@ class Relay {
   private clearBot(bot: User): void {
     for (const t of this.botTimers.get(bot.id) ?? []) clearTimeout(t);
     this.botTimers.delete(bot.id);
-    this.botTurn.delete(bot.id);
     this.users.delete(bot.id);
   }
 
-  private botSay(bot: User, human: User): void {
+  private botSay(bot: User, human: User, incomingText?: string): void {
     const alive = () => human.state === "chat" && human.partnerId === bot.id;
 
     this.emitTo(human.id, { type: "typing", on: true });
@@ -731,13 +797,11 @@ class Relay {
 
         this.emitTo(human.id, { type: "typing", on: false });
 
-        const turn = this.botTurn.get(bot.id) ?? 0;
-        this.botTurn.set(bot.id, turn + 1);
         const entry: ChatEntry = {
           id: randomBytes(5).toString("hex"),
           kind: "msg",
           from: bot.id,
-          text: BOT_LINES[turn % BOT_LINES.length],
+          text: incomingText ? demoReply(incomingText) : DEMO_WELCOME,
           ts: Date.now(),
         };
         room.messages.push(entry);

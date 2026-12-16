@@ -10,6 +10,9 @@ Patuakhali Science and Technology University (PSTU).
 No profiles. No avatars. No persistent chat history. Rooms are destroyed the moment a
 conversation ends.
 
+The demo partner uses local saved replies selected by matching common words and questions.
+Demo messages are not sent to an external AI provider.
+
 ---
 
 ## 0. Deploying
@@ -169,22 +172,25 @@ Health check: `GET /api/health`.
 ## 2b. Testing the chat
 
 **Find a chat can never dead-end.** If nobody else is in the line, the queue falls back to
-a scripted partner after `DEMO_FALLBACK_MS` (default 4000 ms) instead of spinning forever.
+a scripted demo partner after `DEMO_FALLBACK_MS` (default 4000 ms) instead of spinning forever.
 The fallback is cancelled the instant a real student arrives, so real matches always win.
 
 Three ways to test:
 
 | How | What to do |
 | --- | --- |
-| **Solo, zero clicks** | Press **Find a chat**. Alone, you land in a room with a demo partner after ~4s — typing indicator, replies, `delivered`/`read` ticks, Next / End / Block, the 500-char counter, icebreaker chips. All through the real engine and the real SSE stream. |
-| **Solo, on demand** | **Practice with a demo partner** pairs immediately, without entering the queue. |
-| **Two real clients** | Press **Open a 2nd window**. It opens `/auth?roll=…&auto=1`, which pre-fills and auto-submits a roll derived from your *own* session code but a **different faculty** — so it is always a valid, always-distinct second student. Press **Find a chat** in both windows. |
-| **Two devices** | Same thing over the network — the SSE uplink is one long-lived `GET`. |
+| **Solo, zero clicks** | Press **Find a chat**. Alone, you land in a room with a demo partner after ~4s — saved keyword replies, typing indicator, `delivered`/`read` ticks, Next / End / Block, the 500-char counter, and icebreaker chips. |
+| **Solo, on demand** | Choose **Demo partner** in the chat list to open one immediately. |
+| **Two real clients** | Use two separate devices or browsers with different valid PSTU accounts, then press **Find a chat** in both. |
 
-> **Gotcha:** authenticating with the *same* roll number in a second window reuses the
+The demo partner is not a real student or an AI model. It selects from prepared answers by
+matching common words and question patterns, so replies are limited to site help and a few
+general conversation topics. Unknown questions receive a prompt to try a supported topic.
+Messages exist only in the active in-memory room and are cleared when the chat ends.
+
+> **Gotcha:** authenticating with the *same* roll number in two browsers reuses the
 > existing session (that is what keeps a page refresh from orphaning a partner), so both
-> windows become **one** user and can never match each other. The **Open a 2nd window**
-> button sidesteps this by deriving a different faculty code for you.
+> browsers become **one** user and can never match each other. Use two different PSTU accounts.
 
 The demo partner is never counted in `online`, `searching` or `chatting`, and it is
 destroyed with its room. If the SSE uplink ever fails, the lobby shows a **Reconnect**

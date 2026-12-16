@@ -49,7 +49,7 @@ export default function VerifyPage() {
     }
   }
 
-  /* Read ?faculty=… (and the optional auto-verify used by "Open a 2nd window"). */
+  /* Read the faculty selection from the previous step. */
   useEffect(() => {
     if (bootRef.current) return;
     bootRef.current = true;
@@ -61,10 +61,6 @@ export default function VerifyPage() {
       return;
     }
     setFaculty(f);
-
-    const r = (q.get("roll") ?? "").replace(/[^0-9]/g, "").slice(0, 7);
-    setRoll(r);
-    if (q.get("auto") === "1" && r.length === 7) void submit(r, f);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

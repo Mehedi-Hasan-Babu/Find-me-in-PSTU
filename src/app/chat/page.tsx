@@ -7,7 +7,6 @@ import {
   Bot,
   Check,
   CheckCheck,
-  ExternalLink,
   Flag,
   Lock,
   LogOut,
@@ -34,6 +33,12 @@ const OPENERS = [
   "how's the semester going?",
   "what batch are you in?",
   "ok this is fun",
+];
+
+const DEMO_OPENERS = [
+  "How do I find a chat?",
+  "Is my chat saved?",
+  "Can I just talk?",
 ];
 
 const URL_RE = /(https?:\/\/[^\s<>"']+)/gi;
@@ -112,6 +117,8 @@ function Conversation({ relay }: { relay: Relay }) {
   const [atBottom, setAtBottom] = useState(true);
   const [unread, setUnread] = useState(0);
 
+  const partner = state.partner;
+
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const bottomRef = useRef(true);
@@ -172,10 +179,10 @@ function Conversation({ relay }: { relay: Relay }) {
 
   const chars = value.length;
   const over = chars > MAX;
-  const partner = state.partner;
+  const openers = partner?.isDemo ? DEMO_OPENERS : OPENERS;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 flex-1 flex-col">
       {/* header */}
       <div className="flex flex-none items-center gap-3 border-b border-line bg-card px-3 py-2 sm:px-4">
         <span className="avatar h-10 w-10 text-[15px]">{initial(partner?.alias ?? "?")}</span>
@@ -184,7 +191,11 @@ function Conversation({ relay }: { relay: Relay }) {
             {partner?.alias ?? "Partner"}
           </p>
           <p className="truncate text-[12.5px]" style={{ color: state.typing ? "var(--c-accent)" : "var(--c-muted)" }}>
-            {state.typing ? "typing…" : "online · anonymous"}
+            {state.typing
+              ? "typing…"
+              : partner?.isDemo
+                ? "Demo partner · saved replies"
+                : "online · anonymous"}
           </p>
         </div>
         <button
@@ -241,7 +252,9 @@ function Conversation({ relay }: { relay: Relay }) {
           <div className="mx-auto flex max-w-[52rem] flex-col gap-2">
             <div className="mb-1 flex justify-center">
               <span className="rounded-lg bg-card/90 px-3 py-1.5 text-[12px] text-muted shadow-sm">
-                Messages are not stored — this room disappears when you leave.
+                {partner?.isDemo
+                  ? "Demo replies use saved keyword patterns; messages disappear when this room ends."
+                  : "Messages are not stored — this room disappears when you leave."}
               </span>
             </div>
             {state.messages.map((m) => (
@@ -280,7 +293,7 @@ function Conversation({ relay }: { relay: Relay }) {
       <div className="flex-none bg-card px-2.5 py-2.5 sm:px-4">
         {!state.messages.some((m) => m.kind === "msg" && m.mine) && (
           <div className="mx-auto mb-2 flex max-w-[52rem] flex-wrap gap-2">
-            {OPENERS.map((o) => (
+            {openers.map((o) => (
               <button
                 key={o}
                 onClick={() => send(o)}
@@ -339,6 +352,7 @@ function Conversation({ relay }: { relay: Relay }) {
           </span>
         </div>
       </div>
+
     </div>
   );
 }
@@ -377,13 +391,6 @@ function ChatList({ relay, inChat }: { relay: Relay; inChat: boolean }) {
   const { state, findChat, cancelQueue, demo, reconnect, transport, setFilter } = relay;
   const searching = state.phase === "queue";
   const alone = state.counts.online <= 1;
-
-  const openSecondWindow = () => {
-    const f = state.you?.faculty ?? "02";
-    const s = state.you?.session ?? "20";
-    const partner = f === "10" ? "01" : String(Number(f) + 1).padStart(2, "0");
-    window.open(`/verify?faculty=${partner}&roll=${s}${partner}007&auto=1`, "_blank", "noopener");
-  };
 
   const lastMsg = [...state.messages].reverse().find((m) => m.kind === "msg");
   const link = !state.connected
@@ -429,21 +436,6 @@ function ChatList({ relay, inChat }: { relay: Relay; inChat: boolean }) {
             <MessageSquarePlus size={16} strokeWidth={2.1} />
             {searching ? "Searching…" : "Find a chat"}
           </button>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <button
-              onClick={demo}
-              disabled={!state.connected || searching}
-              className="btn btn-ghost flex-1 px-3 py-2 text-[13px]"
-            >
-              <Bot size={15} strokeWidth={2} /> Practice demo
-            </button>
-            <button
-              onClick={openSecondWindow}
-              className="btn btn-ghost flex-1 px-3 py-2 text-[13px]"
-            >
-              <ExternalLink size={14} strokeWidth={2} /> 2nd window
-            </button>
-          </div>
           <div className="mt-3 flex rounded-full bg-raised p-1">
             {FILTERS.map((f) => (
               <button
@@ -532,7 +524,7 @@ function ChatList({ relay, inChat }: { relay: Relay; inChat: boolean }) {
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[15.5px] font-medium">Demo partner</span>
                 <span className="block truncate text-[13.5px] text-muted">
-                  Practice the chat on your own
+                  Common site questions and casual chat
                 </span>
               </span>
             </button>
@@ -547,7 +539,8 @@ function ChatList({ relay, inChat }: { relay: Relay; inChat: boolean }) {
             </p>
           )}
           Matching needs two people — if nobody is online you are dropped into a demo partner
-          after a few seconds instead of waiting forever.
+          after a few seconds. Demo replies use saved question and keyword patterns; the demo is
+          not another student.
         </div>
       </div>
 
