@@ -53,6 +53,16 @@ const URL_RE = /(https?:\/\/[^\s<>"']+)/gi;
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const MAX = 500;
 
+function shouldHideLocalRedisConfigurationError(message: string | null): boolean {
+  return (
+    process.env.NODE_ENV === "development" &&
+    Boolean(
+      message?.includes("UPSTASH_REDIS_REST_URL") &&
+        message.includes("KV_REST_API_URL"),
+    )
+  );
+}
+
 const clock = (ts: number) =>
   `${String(new Date(ts).getHours()).padStart(2, "0")}:${String(
     new Date(ts).getMinutes(),
@@ -403,7 +413,7 @@ function Conversation({ relay, onSkip }: { relay: Relay; onSkip: () => void }) {
               }
             }}
             placeholder="Type a message"
-            className="scroll-thin max-h-[120px] min-h-[44px] flex-1 resize-none rounded-3xl border border-line bg-raised px-4 py-3 text-[15px] leading-snug text-ink placeholder:text-faint focus:border-accent focus:bg-card focus:outline-none"
+            className="scroll-thin max-h-[120px] min-h-[44px] flex-1 resize-none rounded-3xl border border-line bg-raised px-4 py-3 text-base leading-snug text-ink placeholder:text-faint focus:border-accent focus:bg-card focus:outline-none"
           />
           <button
             onClick={submit}
@@ -746,7 +756,7 @@ function ChatList({
               })}
             </div>
           )}
-          {state.error && (
+          {state.error && !shouldHideLocalRedisConfigurationError(state.error) && (
             <p role="alert" className="mt-3 rounded-lg bg-bad/5 px-2.5 py-2 text-[12px] text-bad">
               <button onClick={clearError} className="text-left">{state.error}</button>
             </p>
@@ -903,7 +913,9 @@ export default function ChatPage() {
       <>
         <Header online={0} />
         <main className="flex min-h-[calc(100dvh-3.5rem)] flex-col items-center justify-center gap-4 px-4">
-          <p role="alert" className="text-center text-[14px] text-bad">{entryError}</p>
+          {entryError && !shouldHideLocalRedisConfigurationError(entryError) && (
+            <p role="alert" className="text-center text-[14px] text-bad">{entryError}</p>
+          )}
           <button
             onClick={() => {
               setEntryError(null);
@@ -927,7 +939,7 @@ export default function ChatPage() {
         chatting={state.counts.chatting}
       />
 
-      <main className="mx-auto flex h-[calc(100dvh-3.5rem)] max-w-[1400px] overflow-hidden">
+      <main className="fixed inset-x-0 bottom-0 top-[57px] mx-auto flex min-h-0 max-w-[1400px] overflow-hidden">
         <aside
           className={`min-h-0 w-full flex-col border-r border-line bg-card lg:flex lg:w-[24rem] xl:w-[26rem] ${
             inChat ? "hidden" : "flex"

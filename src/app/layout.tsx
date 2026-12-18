@@ -13,6 +13,7 @@ export const viewport: Viewport = {
   themeColor: "#e7f0fa",
   width: "device-width",
   initialScale: 1,
+  interactiveWidget: "resizes-content",
 };
 
 const themeScript = `try{
