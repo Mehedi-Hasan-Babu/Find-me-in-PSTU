@@ -1,4 +1,7 @@
-import { relay } from "@/lib/relay";
+import {
+  authorizeRelayServiceRequest,
+  forwardRelayRequest,
+} from "@/lib/relayProxy";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -9,6 +12,13 @@ export const maxDuration = 300;
  * carries presence, matchmaking, typing cues, messages and read receipts.
  */
 export async function GET(req: Request) {
+  const upstream = await forwardRelayRequest(req, "/api/relay/stream");
+  if (upstream) return upstream;
+
+  const unauthorized = authorizeRelayServiceRequest(req);
+  if (unauthorized) return unauthorized;
+
+  const { relay } = await import("@/lib/relay");
   const url = new URL(req.url);
   const token = url.searchParams.get("token");
   const user = relay.getByToken(token);

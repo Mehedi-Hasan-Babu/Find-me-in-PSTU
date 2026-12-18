@@ -1,11 +1,14 @@
 import { NextResponse } from "next/server";
 import { randomBytes } from "node:crypto";
-import { relay } from "@/lib/relay";
 import {
   containsProfanity,
   MESSAGE_MODERATION_WARNING,
   NOTE_MODERATION_WARNING,
 } from "@/lib/profanityFilter";
+import {
+  authorizeRelayServiceRequest,
+  forwardRelayRequest,
+} from "@/lib/relayProxy";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -43,6 +46,14 @@ function bearer(req: Request, body: Record<string, unknown>): string | null {
 }
 
 export async function POST(req: Request) {
+  const upstream = await forwardRelayRequest(req, "/api/relay");
+  if (upstream) return upstream;
+
+  const unauthorized = authorizeRelayServiceRequest(req);
+  if (unauthorized) return unauthorized;
+
+  const { relay } = await import("@/lib/relay");
+
   let body: Record<string, unknown>;
   try {
     body = (await req.json()) as Record<string, unknown>;
@@ -180,6 +191,12 @@ export async function POST(req: Request) {
   }
 }
 
-export async function GET() {
+export async function GET(req: Request) {
+  const upstream = await forwardRelayRequest(req, "/api/relay");
+  if (upstream) return upstream;
+
+  const unauthorized = authorizeRelayServiceRequest(req);
+  if (unauthorized) return unauthorized;
+
   return json({ ok: true, service: "pstu-anon-relay", nonce: randomBytes(4).toString("hex") });
 }

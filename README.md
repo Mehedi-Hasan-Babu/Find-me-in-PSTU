@@ -78,9 +78,12 @@ npm run build && npm start
 
 ### Environment variables
 
-| Key | Required | Purpose |
+| Key | Where to set | Purpose |
 | --- | --- | --- |
-| `NEXT_OUTPUT` | no | Set to `standalone` by the Dockerfile. Leave unset otherwise. |
+| `NEXT_OUTPUT` | Docker build | Set to `standalone` by the Dockerfile. Leave unset otherwise. |
+| `RELAY_UPSTREAM_URL` | Vercel frontend | Origin of the single relay service, e.g. `https://pstu-relay.example.com` (no path). |
+| `RELAY_UPSTREAM_SECRET` | Vercel frontend | Shared secret sent only from Vercel's server routes to the relay service. |
+| `RELAY_SERVICE_SECRET` | Relay service, when proxied | Must match `RELAY_UPSTREAM_SECRET`; rejects direct relay API requests. |
 
 ### Notes for the host you pick
 
@@ -99,12 +102,24 @@ npm run build && npm start
 
 ### If you genuinely must use Vercel
 
-There is no database configuration required. The in-memory relay still cannot reliably
-coordinate across Vercel's independent serverless instances. A token sent to a different
-process is unknown there; the client starts a fresh anonymous session automatically, but an
-active queue or chat is lost. Making matchmaking consistent across instances would require
-shared infrastructure and a redesign; this project intentionally keeps all user and chat
-state process-local and non-persistent.
+Keep the frontend on Vercel and run the relay on one always-on Node service:
+
+1. Deploy this repository to Railway, Render, Fly.io, or another single-instance Docker host.
+   The included `Dockerfile` runs the relay and web app together. Configure exactly one
+   instance and set `RELAY_SERVICE_SECRET` to a long random value.
+2. In Vercel project settings, set `RELAY_UPSTREAM_URL` to that service's HTTPS origin
+   (origin only, without `/api` or a trailing path) and set `RELAY_UPSTREAM_SECRET` to the
+   same random value.
+3. Redeploy the Vercel frontend. Its `/api/relay`, SSE stream, and `/api/presence` handlers
+   now proxy to the single relay process. The relay rejects API and stream requests that do
+   not carry the shared secret.
+
+Do not set `RELAY_UPSTREAM_URL` on the relay service itself. If either Vercel variable is
+missing or invalid, the proxy responds with an explicit configuration error rather than
+silently starting an isolated relay. No database or chat-history storage is introduced:
+presence, queues, and active room messages stay in that one process's memory and are lost
+when the relay restarts. A relay restart ends active sessions, but normal Vercel function
+instance changes no longer create new sessions or split online counts.
 
 ---
 
@@ -114,7 +129,7 @@ state process-local and non-persistent.
 | --- | --- |
 | Framework | Next.js 16 (App Router, Route Handlers, RSC where useful) |
 | Real-time | **Server-Sent Events** uplink + `POST` actions (no extra server process, no WS dependency) |
-| State engine | In-process singleton (`src/lib/relay.ts`) — presence, FIFO queue, ephemeral rooms |
+| State engine | In-process singleton (`src/lib/relay.ts`) on one relay host; Vercel API routes proxy to that host |
 | Persistence | None — user and chat state is volatile process memory |
 | Styling | Tailwind v4 tokens driven by CSS custom properties (dark ⇄ light) |
 | Icons / motion | `lucide-react`; motion is plain CSS only — no animation library ships |
