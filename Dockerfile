@@ -1,12 +1,10 @@
 # ── Find me in PSTU ────────────────────────────────────────────────────────
-# Multi-stage build for any host that runs a long-lived container:
-# Railway, Render, Fly.io, Koyeb, Google Cloud Run, or a plain VPS.
-#
-# The relay keeps matchmaking state in process memory by design (see README
-# §"Why not Vercel"), so it needs ONE process that stays alive — not serverless.
+# Multi-stage build for container hosts such as Railway, Render, Fly.io,
+# Google Cloud Run, or a plain VPS. The shared relay state is stored in Upstash
+# Redis, so the app can also run on horizontally scaled/serverless hosts.
 #
 #   docker build -t pstu-anon .
-#   docker run -p 3000:3000 -e AUTH_PEPPER=... pstu-anon
+#   docker run -p 3000:3000 --env-file .env pstu-anon
 
 # ── 1. dependencies ────────────────────────────────────────────────────────
 FROM node:22-alpine AS deps

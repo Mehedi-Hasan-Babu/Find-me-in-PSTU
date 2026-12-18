@@ -1,83 +1,116 @@
 import {
-  authorizeRelayServiceRequest,
-  forwardRelayRequest,
-} from "@/lib/relayProxy";
+  drainRelayEvents,
+  relayErrorResponse,
+  withRelay,
+} from "@/lib/relay";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
-/**
- * Server-Sent Events uplink. One long-lived connection per anonymous guest
- * carries presence, matchmaking, typing cues, messages and read receipts.
- */
+const STREAM_POLL_MS = 2_500;
+const HEARTBEAT_MS = 12_000;
+
 export async function GET(req: Request) {
-  const upstream = await forwardRelayRequest(req, "/api/relay/stream");
-  if (upstream) return upstream;
+  const token = new URL(req.url).searchParams.get("token");
+  if (!token) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
 
-  const unauthorized = authorizeRelayServiceRequest(req);
-  if (unauthorized) return unauthorized;
-
-  const { relay } = await import("@/lib/relay");
-  const url = new URL(req.url);
-  const token = url.searchParams.get("token");
-  const user = relay.getByToken(token);
-
-  if (!user) {
-    return new Response(JSON.stringify({ error: "Unauthorized" }), {
-      status: 401,
-      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  let initialEvents: Record<string, unknown>[];
+  let userId: string;
+  try {
+    const session = await withRelay((relay) => {
+      const user = relay.getByToken(token);
+      if (!user) return null;
+      relay.touch(user.id);
+      return { userId: user.id, hello: relay.hello(user) };
     });
+    if (!session) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+    userId = session.userId;
+    initialEvents = [session.hello, ...(await drainRelayEvents(userId))];
+  } catch (error) {
+    return relayErrorResponse(error);
   }
 
   const encoder = new TextEncoder();
-  const abort = new AbortController();
-  let send: (evt: unknown) => void = () => {};
-
+  let cleanupStream = () => {};
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       let open = true;
-      const write = (chunk: string) => {
+      let polling = false;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+      let lastTouch = Date.now();
+
+      const write = (value: string) => {
         if (!open) return;
         try {
-          controller.enqueue(encoder.encode(chunk));
+          controller.enqueue(encoder.encode(value));
         } catch {
-          open = false;
+          cleanup();
         }
       };
 
-      send = (evt: unknown) => write(`data: ${JSON.stringify(evt)}\n\n`);
-
-      relay.attach(user.id, send);
-      write(`retry: 1500\n\n`);
-      send(relay.hello(user));
-
-      // A real `data:` ping, not a comment: the client needs an event it can
-      // actually observe to tell a live stream apart from one being buffered
-      // by an intermediary.
-      const heartbeat = setInterval(() => {
-        write(`: hb ${Date.now()}\n\n`);
-        write(`data: {"type":"ping","ts":${Date.now()}}\n\n`);
-      }, 12_000);
+      const send = (event: Record<string, unknown>) => {
+        write(`data: ${JSON.stringify(event)}\n\n`);
+      };
 
       const cleanup = () => {
         if (!open) return;
         open = false;
-        clearInterval(heartbeat);
-        relay.detach(user.id, send);
+        if (pollTimer) clearInterval(pollTimer);
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        req.signal.removeEventListener("abort", cleanup);
         try {
           controller.close();
         } catch {
-          /* already closed */
+          // The client may have closed the stream already.
         }
       };
+      cleanupStream = cleanup;
 
-      abort.signal.addEventListener("abort", cleanup);
+      for (const event of initialEvents) send(event);
 
-      req.signal.addEventListener("abort", cleanup);
+      pollTimer = setInterval(() => {
+        if (!open || polling) return;
+        polling = true;
+        void (async () => {
+          if (Date.now() - lastTouch >= HEARTBEAT_MS) {
+            const active = await withRelay((relay) => relay.touch(userId));
+            if (!active) {
+              send({ type: "error", message: "Session expired. Start a new anonymous session." });
+              cleanup();
+              return;
+            }
+            lastTouch = Date.now();
+          }
+          const events = await drainRelayEvents(userId);
+          for (const event of events) send(event);
+        })()
+          .catch((error: unknown) => {
+            send({
+              type: "error",
+              message: "The shared relay is temporarily unavailable. Reconnecting…",
+            });
+            console.error("[relay-stream] Redis event poll failed.", error);
+            cleanup();
+          })
+          .finally(() => {
+            polling = false;
+          });
+      }, STREAM_POLL_MS);
+
+      heartbeatTimer = setInterval(() => {
+        write(`data: {"type":"ping","ts":${Date.now()}}\n\n`);
+      }, HEARTBEAT_MS);
+
+      req.signal.addEventListener("abort", cleanup, { once: true });
     },
     cancel() {
-      abort.abort();
+      cleanupStream();
     },
   });
 

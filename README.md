@@ -18,46 +18,19 @@ Demo messages are not sent to an external AI provider.
 
 ### Can I host this on Vercel?
 
-**Not as-is.** Vercel will build and serve the pages fine, but matchmaking will break, and
-it breaks silently in exactly the way that is hardest to debug.
+Yes. The relay uses Upstash Redis as a shared, short-lived state store, so separate Vercel
+function instances see the same guest sessions, presence, notes, matchmaking queue, invites,
+rooms, and event backlog. No single long-lived relay process is required.
 
-Here is the specific problem:
-
-```
-src/lib/relay.ts
-  private users     = new Map<string, User>()   // who is online
-  private rooms     = new Map<string, Room>()   // active 1-on-1 chats
-  private queue     = new Map<string, string>() // FIFO matchmaking line
-  private listeners = new Map<string, Set<Send>>()
-  ...
-  const relay = g.__pstuRelay ?? (g.__pstuRelay = new Relay());  // globalThis singleton
-```
-
-All matchmaking state lives **in the memory of one Node process**. That is a deliberate
-design choice (see below), but Vercel runs route handlers as **stateless functions that
-scale horizontally** — there is no shared process and no way to pin one.
-
-| Symptom on Vercel | Cause |
-| --- | --- |
-| Two students never match | `POST /api/relay` (user A) and the SSE stream (user B) are served by **different instances**, each with its own empty queue. `drain()` pairs nobody. |
-| Online count is wrong (stuck at 1, or flickers) | Every instance reports only *its own* listeners to `GET /api/presence`. |
-| Chat state disappears or a guest session restarts | A scale-out event moves the next request to a different instance, which has never heard of that session or `roomId`. The client starts a fresh anonymous session automatically. |
-| Demo partner appears then disappears | Same instance hop — the room only exists on the instance that created it. |
-
-To be precise about what is *not* the problem: Vercel **does** support streaming responses
-and SSE, and a single 20 s long-poll is well inside its execution limits. Transport is not
-the issue. **Shared mutable state is.** No amount of `maxDuration` or `vercel.json` tuning
-fixes it.
-
-There is also a reason not to "fix" it by moving state to a database: this app's central
-promise is that **no user or chat data is persisted**. The app has no database connection: guest sessions, queues, blocklists, rooms and messages
-exist only in process memory. Rooms and pending message events are cleared as soon as either
-participant leaves.
+The app does not keep a chat-history database. Active relay state is stored in Redis with a
+120-second TTL, refreshed by active clients. Disconnected sessions are removed after the
+heartbeat grace period, and room messages are deleted as soon as a participant ends, skips,
+or leaves the chat.
 
 ### So where should it run?
 
-Anywhere that keeps **one long-lived Node process** alive. Zero code changes required —
-a `Dockerfile` is included.
+The included `Dockerfile` can also be deployed to Railway, Render, Fly.io, Cloud Run, or a
+VPS. Those hosts use the same Upstash configuration.
 
 | Host | How |
 | --- | --- |
@@ -81,45 +54,34 @@ npm run build && npm start
 | Key | Where to set | Purpose |
 | --- | --- | --- |
 | `NEXT_OUTPUT` | Docker build | Set to `standalone` by the Dockerfile. Leave unset otherwise. |
-| `RELAY_UPSTREAM_URL` | Vercel frontend | Origin of the single relay service, e.g. `https://pstu-relay.example.com` (no path). |
-| `RELAY_UPSTREAM_SECRET` | Vercel frontend | Shared secret sent only from Vercel's server routes to the relay service. |
-| `RELAY_SERVICE_SECRET` | Relay service, when proxied | Must match `RELAY_UPSTREAM_SECRET`; rejects direct relay API requests. |
+| `UPSTASH_REDIS_REST_URL` | Vercel or app host | Upstash Redis REST endpoint. |
+| `UPSTASH_REDIS_REST_TOKEN` | Vercel or app host | Token for the Upstash Redis database. |
+| `KV_REST_API_URL` | Vercel Upstash integration | Alternative Upstash Redis REST endpoint. |
+| `KV_REST_API_TOKEN` | Vercel Upstash integration | Alternative token for the Upstash Redis database. |
 
 ### Notes for the host you pick
 
-- **One instance.** If your host offers autoscaling, keep the relay at **1 replica / 0 max
-  scale-to-zero**. Scaling to 2 replicas reintroduces exactly the Vercel problem. On Cloud
-  Run set `max-instances=1`; on Fly set `[env]` + `min_machines_running = 1` and stay on one
-  machine.
-- **Streaming.** SSE needs the proxy in front of the app to not buffer responses. Railway,
-  Render, Fly and Cloud Run work out of the box. On a VPS, disable response buffering for
-  the stream route (`proxy_buffering off;` in nginx) — the route already sends
-  `X-Accel-Buffering: no`.
-- **Idle reaping.** Some platforms recycle containers that look idle. The app sends an SSE
-  heartbeat every 12 s and a background timer runs every 20 s, which is normally enough to
-  look alive; a TCP-level keepalive on the platform side removes any doubt.
+- **Shared Redis.** Set either the `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`
+  pair or the `KV_REST_API_URL` / `KV_REST_API_TOKEN` pair in every environment that runs
+  the app. Without either complete pair, the API returns an explicit configuration error
+  rather than falling back to process-local state.
+- **Streaming.** SSE needs the proxy in front of the app to not buffer responses. On a VPS,
+  disable response buffering for the stream route (`proxy_buffering off;` in nginx) — the
+  route sends `X-Accel-Buffering: no`.
+- **Ephemeral data.** Redis contains only active sessions and relay state; the shared state
+  key expires after 120 seconds without activity. Messages are removed immediately on room
+  teardown and are never copied to a chat-history store.
 - **Region.** Keep the app close to its users for lower latency.
 
-### If you genuinely must use Vercel
+### Vercel setup
 
-Keep the frontend on Vercel and run the relay on one always-on Node service:
+1. Create an Upstash Redis database or connect the Upstash integration to the Vercel project.
+2. Ensure either the `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` pair or the
+   `KV_REST_API_URL` / `KV_REST_API_TOKEN` pair is available in the Vercel project environment.
+3. Redeploy. The relay actions, SSE stream, and presence endpoint now share state through Redis.
 
-1. Deploy this repository to Railway, Render, Fly.io, or another single-instance Docker host.
-   The included `Dockerfile` runs the relay and web app together. Configure exactly one
-   instance and set `RELAY_SERVICE_SECRET` to a long random value.
-2. In Vercel project settings, set `RELAY_UPSTREAM_URL` to that service's HTTPS origin
-   (origin only, without `/api` or a trailing path) and set `RELAY_UPSTREAM_SECRET` to the
-   same random value.
-3. Redeploy the Vercel frontend. Its `/api/relay`, SSE stream, and `/api/presence` handlers
-   now proxy to the single relay process. The relay rejects API and stream requests that do
-   not carry the shared secret.
-
-Do not set `RELAY_UPSTREAM_URL` on the relay service itself. If either Vercel variable is
-missing or invalid, the proxy responds with an explicit configuration error rather than
-silently starting an isolated relay. No database or chat-history storage is introduced:
-presence, queues, and active room messages stay in that one process's memory and are lost
-when the relay restarts. A relay restart ends active sessions, but normal Vercel function
-instance changes no longer create new sessions or split online counts.
+The same configuration is required for local development and other deployment hosts. Never
+commit the Upstash token to the repository.
 
 ---
 
@@ -129,8 +91,8 @@ instance changes no longer create new sessions or split online counts.
 | --- | --- |
 | Framework | Next.js 16 (App Router, Route Handlers, RSC where useful) |
 | Real-time | **Server-Sent Events** uplink + `POST` actions (no extra server process, no WS dependency) |
-| State engine | In-process singleton (`src/lib/relay.ts`) on one relay host; Vercel API routes proxy to that host |
-| Persistence | None — user and chat state is volatile process memory |
+| State engine | Upstash Redis shared by all Next.js route-handler instances |
+| Persistence | Ephemeral relay snapshot with a 120-second TTL; rooms/messages are deleted on leave |
 | Styling | Tailwind v4 tokens driven by CSS custom properties (dark ⇄ light) |
 | Icons / motion | `lucide-react`; motion is plain CSS only — no animation library ships |
 
@@ -148,20 +110,19 @@ block `text/event-stream`, so the client does not put all its faith in one conne
 | | SSE (default) | Long-poll (fallback) |
 | --- | --- | --- |
 | Trigger | — | stream not open after **6 s**, or `EventSource` reaches `CLOSED` |
-| Request | one long-lived `GET /api/relay/stream` | looping `POST /api/relay {type:"poll", timeout:20000}` |
-| Server | `attach` / `detach` + `emitTo` | `waiters` map — the request parks until an event arrives |
+| Request | one long-lived `GET /api/relay/stream` | looping `POST /api/relay {type:"poll"}` |
+| Server | reads the shared Redis event backlog every 2.5 s | returns queued Redis events; the client retries after a short delay |
 
 Both feed the same `handleEvent()` switch in `src/lib/useRelay.ts`, so behaviour is
-identical. Events that arrive while nobody is attached are held in a capped `backlog` and
-drained by the next poll; a poll also drops any stale SSE listener from the same session so
-a dead socket can never swallow an event. The lobby shows which uplink is active —
+identical. Events are held in a capped, short-lived Redis backlog until the client drains
+them, so a different function instance can deliver events without relying on process memory.
+The lobby shows which uplink is active —
 `live stream · connected`, `long-poll uplink · live`, or `reconnecting…`.
 
 > A dead stream used to log you out. It no longer does: transport failures now degrade to
 > polling, and only an HTTP `401` clears the session.
 
-If you later move to a custom server, `src/lib/relay.ts` is transport-agnostic — only
-`attach/detach/emitTo` would change.
+All route instances share the same Redis-backed relay state.
 
 ---
 
@@ -200,7 +161,7 @@ Three ways to test:
 The demo partner is not a real participant or an AI model. It selects from prepared answers by
 matching common words and question patterns, so replies are limited to site help and a few
 general conversation topics. Unknown questions receive a prompt to try a supported topic.
-Messages exist only in the active in-memory room and are cleared when the chat ends.
+Messages exist only in the active Redis-backed room and are cleared when the chat ends.
 
 The demo partner is never counted in `online`, `searching` or `chatting`, and it is
 destroyed with its room. If the SSE uplink ever fails, the lobby shows a **Reconnect**
@@ -209,7 +170,7 @@ button instead of a silently disabled one.
 Online users may share an optional short note. The lobby's notes queue lists only users
 with a non-empty note; the header's online badge remains the total live count. Tapping an
 available note-sharer sends an invite; they must accept before a private chat opens.
-Notes and invites expire with the in-memory session and are never saved.
+Notes and invites expire with the temporary Redis session and are never saved as history.
 
 The respect pledge is required before matchmaking or starting an invite/demo conversation.
 Its acceptance is scoped to the current anonymous token in `sessionStorage`; it does not
@@ -223,7 +184,7 @@ relay. Edit the starter word list and normalization rules in `src/lib/profanityF
 ```
 src/
 ├─ lib/
-│  ├─ relay.ts       Presence, invites, FIFO matchmaking + ephemeral rooms
+│  ├─ relay.ts       Upstash-backed presence, invites, FIFO matchmaking + ephemeral rooms
 │  ├─ useRelay.ts     Client session: SSE uplink, reducer, all actions
 │  └─ profanityFilter.ts Editable moderation terms and normalization
 ├─ app/api/
@@ -252,15 +213,11 @@ src/
 ## 4. Anonymous sessions
 
 Opening `/chat` creates a random guest identity. No roll number, faculty, or student
-eligibility is checked; this is anonymous chat, not institutional authentication. Only the
-temporary alias and session token are kept in browser `sessionStorage` to recover a
-same-process session after navigation or refresh.
-
-The relay's user map is process-local, while `sessionStorage` only preserves the browser
-token. A reload that outlasts the relay's 60-second disconnect grace period, a process restart,
-or a request routed to another server instance can invalidate that token. Previously, a 401
-cleared the token and sent users back through roll verification; now the chat starts a fresh
-anonymous session automatically. An active room can still be lost when its process disappears.
+eligibility is checked; this is anonymous chat, not institutional authentication. The
+temporary alias and session token are kept in browser `sessionStorage`; active session state
+is shared through Upstash Redis so refreshes and function-instance changes can recover it.
+Inactive sessions expire after the disconnect grace period, and the shared state key has a
+120-second TTL.
 
 ---
 
@@ -270,11 +227,11 @@ anonymous session automatically. An active room can still be lost when its proce
   participants.
 * **Repeat avoidance** — a pair that just talked is deprioritised for 45 s, with a
   fallback pass so a two-student queue still matches.
-* **Blocklist** — blocking adds the partner's temporary session id to an in-memory set and
+* **Blocklist** — blocking adds the partner's temporary session id to an ephemeral set and
   excludes them from future pairing during that session.
 * **Presence** — `online` = active guest sessions, `searching` = people in the queue, and
   `chatting` = real people in active rooms. Counts and the online directory update live.
-* **Public notes** — optional 160-character notes live only in relay memory. The lobby list
+* **Public notes** — optional 160-character notes live only in the temporary relay state. The lobby list
   includes only non-empty notes; clearing a note or disconnecting removes it from the list.
   Online users can invite available users; the owner must accept, and an invite expires after
   30 seconds.
@@ -304,14 +261,14 @@ persists to `localStorage`.
 
 ## 7. Privacy contract
 
-1. The app has **no database** and performs no server-side persistent writes for user,
-   identity, report, room or message data.
-2. No roll number or faculty details are collected. Guest identities and public notes live
-   only in active process memory.
+1. The app has **no durable database or chat-history store**. Upstash Redis temporarily holds
+   active relay state with a 120-second TTL so Vercel instances can coordinate.
+2. No roll number or faculty details are collected. Guest identities and public notes exist
+   only in active Redis state and expire after inactivity.
 3. Chat messages live only in the active room and clients' memory. When either participant
-   ends, skips, blocks or leaves, the room and pending message events are cleared. The other
-   participant can keep the visible transcript until choosing Home or Next Chat; it is not
-   saved or restored after a page reload.
+   ends, skips, blocks or leaves, the Redis room and pending message events are deleted. The
+   other participant can keep the visible transcript until choosing Home or Next Chat; it is
+   not restored after the room has ended.
 4. Session tokens and display aliases are kept in browser `sessionStorage` for refresh
    recovery and removed when the user ends the session. The pledge marker is scoped to that
    token. No chat messages are stored there.

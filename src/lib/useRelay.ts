@@ -667,7 +667,7 @@ export function useRelay() {
           if (!res.ok) throw new Error(`poll ${res.status}`);
           const data = (await res.json()) as { events?: Record<string, unknown>[] };
           if (!alive) return;
-          delay = 0;
+          delay = data.events?.length ? 0 : 1500;
           first = false;
           dispatch({ type: "connected", on: true });
           for (const evt of data.events ?? []) handleEvent(evt);

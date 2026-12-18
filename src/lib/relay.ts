@@ -1,15 +1,13 @@
 /**
  * ─────────────────────────────────────────────────────────────────────────────
- * RELAY ENGINE — presence, FIFO matchmaking queue, ephemeral 1-on-1 rooms
+ * RELAY ENGINE — Redis-backed presence, matchmaking, and ephemeral 1-on-1 rooms
  * ─────────────────────────────────────────────────────────────────────────────
- * In-process, memory-resident, zero persistence by design: rooms are dropped
- * the moment a chat ends, so no transcript ever reaches disk.
- *
- * A single instance is hung off globalThis so every route handler in the
- * Next.js server process shares one queue and one presence set.
+ * Active state is shared through Upstash Redis with a short TTL. Room contents
+ * and queued room events are deleted as soon as a chat ends.
  * ─────────────────────────────────────────────────────────────────────────────
  */
 import { randomBytes } from "node:crypto";
+import { Redis } from "@upstash/redis";
 import {
   containsProfanity,
   MESSAGE_MODERATION_WARNING,
@@ -60,8 +58,6 @@ interface User {
   blocked: Set<string>;
   queueSince: number;
   lastTypingAt: number;
-  typingTimer: ReturnType<typeof setTimeout> | null;
-  offlineTimer: ReturnType<typeof setTimeout> | null;
   createdAt: number;
   /** Scripted demo partner—never counted as a real student. */
   isBot?: boolean;
@@ -71,7 +67,27 @@ interface Invite {
   id: string;
   fromId: string;
   toId: string;
-  timer: ReturnType<typeof setTimeout> | null;
+  createdAt: number;
+}
+
+type UserSnapshot = Omit<User, "blocked"> & {
+  blocked: string[];
+};
+
+interface RelaySnapshot {
+  version: 1;
+  users: UserSnapshot[];
+  rooms: Room[];
+  queue: string[];
+  pollSessions: [string, number][];
+  backlog: [string, RelayEvent[]][];
+  invites: Invite[];
+  inviteByUser: [string, string][];
+}
+
+interface RelayOutbox {
+  events: Map<string, RelayEvent[]>;
+  roomPurges: Map<string, Set<string>>;
 }
 
 const DEMO_WELCOME =
@@ -160,8 +176,6 @@ interface Room {
   startedAt: number;
 }
 
-type Send = (evt: RelayEvent) => void;
-
 /* ── alias generation ─────────────────────────────────────────────────────── */
 
 const HANDLES = [
@@ -174,6 +188,12 @@ const HANDLES = [
 const DISCONNECT_GRACE_MS = 60_000;
 const INVITE_TTL_MS = 30_000;
 const NOTE_MAX_LENGTH = 160;
+const RELAY_NAMESPACE = `pstu:relay:${process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "development"}`;
+const STATE_KEY = `${RELAY_NAMESPACE}:state:v1`;
+const LOCK_KEY = `${RELAY_NAMESPACE}:lock:v1`;
+const STATE_TTL_SECONDS = 120;
+const LOCK_TTL_MS = 15_000;
+const LOCK_WAIT_MS = 5_000;
 
 function makeAlias(): { alias: string; anonId: string } {
   const anonId = String(Math.floor(1000 + Math.random() * 9000));
@@ -183,15 +203,74 @@ function makeAlias(): { alias: string; anonId: string } {
 
 /* ── engine ───────────────────────────────────────────────────────────────── */
 
-class Relay {
+export class Relay {
   private users = new Map<string, User>();
   private byToken = new Map<string, User>();
   private rooms = new Map<string, Room>();
   private queue: string[] = [];
-  private listeners = new Map<string, Set<Send>>();
   private pollSessions = new Map<string, number>();
   private invites = new Map<string, Invite>();
   private inviteByUser = new Map<string, string>();
+
+  exportState(): RelaySnapshot {
+    return {
+      version: 1,
+      users: [...this.users.values()].map(({ blocked, ...user }) => ({ ...user, blocked: [...blocked] })),
+      rooms: [...this.rooms.values()],
+      queue: this.queue,
+      pollSessions: [...this.pollSessions],
+      backlog: [...this.backlog],
+      invites: [...this.invites.values()],
+      inviteByUser: [...this.inviteByUser],
+    };
+  }
+
+  restoreState(value: unknown): void {
+    this.users.clear();
+    this.byToken.clear();
+    this.rooms.clear();
+    this.queue = [];
+    this.pollSessions.clear();
+    this.backlog.clear();
+    this.roomPurges.clear();
+    this.invites.clear();
+    this.inviteByUser.clear();
+
+    if (value === null || value === undefined) return;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("The shared relay state has an unsupported format.");
+    }
+    const snapshot = value as RelaySnapshot;
+    if (
+      snapshot.version !== 1 ||
+      !Array.isArray(snapshot.users) ||
+      !Array.isArray(snapshot.rooms) ||
+      !Array.isArray(snapshot.queue) ||
+      !Array.isArray(snapshot.pollSessions) ||
+      !Array.isArray(snapshot.backlog) ||
+      !Array.isArray(snapshot.invites) ||
+      !Array.isArray(snapshot.inviteByUser)
+    ) {
+      throw new Error("The shared relay state has an unsupported format.");
+    }
+
+    for (const user of snapshot.users) {
+      const restored: User = {
+        ...user,
+        blocked: new Set(user.blocked),
+      };
+      this.users.set(restored.id, restored);
+      if (!restored.isBot) this.byToken.set(restored.token, restored);
+    }
+    for (const room of snapshot.rooms) this.rooms.set(room.id, room);
+    this.queue = snapshot.queue;
+    this.pollSessions = new Map(snapshot.pollSessions);
+    this.backlog = new Map(snapshot.backlog);
+    for (const invite of snapshot.invites) {
+      this.invites.set(invite.id, invite);
+    }
+    this.inviteByUser = new Map(snapshot.inviteByUser);
+  }
 
   /* ── accounts ──────────────────────────────────────────────────────────── */
 
@@ -213,8 +292,6 @@ class Relay {
       blocked: new Set(),
       queueSince: 0,
       lastTypingAt: 0,
-      typingTimer: null,
-      offlineTimer: null,
       createdAt: Date.now(),
     };
     this.users.set(user.id, user);
@@ -231,6 +308,19 @@ class Relay {
     return this.users.get(userId)?.hasPledged === true;
   }
 
+  touch(userId: string): boolean {
+    const user = this.users.get(userId);
+    if (!user || user.isBot) return false;
+    const wasConnected = this.isConnected(userId);
+    this.pollSessions.set(userId, Date.now());
+    user.createdAt = Date.now();
+    if (!wasConnected) {
+      this.broadcastPresence();
+      if (user.state === "queue") this.drain();
+    }
+    return true;
+  }
+
   pledge(userId: string): boolean {
     const user = this.users.get(userId);
     if (!user || user.isBot) return false;
@@ -238,172 +328,32 @@ class Relay {
     return true;
   }
 
-  /* ── presence transport ────────────────────────────────────────────────── */
+  /* ── shared event outbox ──────────────────────────────────────────────── */
 
-  attach(userId: string, send: Send): void {
-    // The stream now delivers live — don't replay held events on top of `hello`.
-    this.releaseTransport(userId);
-    this.pollSessions.delete(userId);
-
-    const set = this.listeners.get(userId) ?? new Set<Send>();
-    set.add(send);
-    this.listeners.set(userId, set);
-
-    const u = this.users.get(userId);
-    if (u?.offlineTimer) {
-      clearTimeout(u.offlineTimer);
-      u.offlineTimer = null;
-    }
-    if (u) u.createdAt = Date.now();
-    this.broadcastPresence();
-    if (u?.state === "queue") this.drain();
-  }
-
-  detach(userId: string, send: Send): void {
-    const set = this.listeners.get(userId);
-    set?.delete(send);
-    if (set && set.size === 0) this.listeners.delete(userId);
-
-    const u = this.users.get(userId);
-    if (!u) return;
-    // Grace window so an EventSource auto-reconnect does not drop a live chat.
-    if (this.listeners.has(userId)) return;
-    if (u.offlineTimer) clearTimeout(u.offlineTimer);
-    u.offlineTimer = setTimeout(() => this.offline(userId), DISCONNECT_GRACE_MS);
-    this.broadcastPresence();
-  }
-
-  /** Pollers that are currently parked inside a long-poll request. */
-  private waiters = new Map<
-    string,
-    { resolve: (events: RelayEvent[]) => void; timer: ReturnType<typeof setTimeout> }
-  >();
-  /** Events that arrived while nobody was attached — drained by the next poll. */
   private backlog = new Map<string, RelayEvent[]>();
+  private roomPurges = new Map<string, Set<string>>();
 
   private emitTo(userId: string, evt: RelayEvent): void {
-    const waiter = this.waiters.get(userId);
-    if (waiter) {
-      this.waiters.delete(userId);
-      clearTimeout(waiter.timer);
-      const pending = this.backlog.get(userId) ?? [];
-      this.backlog.delete(userId);
-      waiter.resolve(pending.length ? [...pending, evt] : [evt]);
-      return;
-    }
-
-    const set = this.listeners.get(userId);
-    if (set) {
-      for (const send of set) {
-        try {
-          send(evt);
-        } catch {
-          /* dead socket, cleaned up by its own abort handler */
-        }
-      }
-      return;
-    }
-
-    // Nobody attached right now (between polls, or during an SSE blip) — hold
-    // the event briefly instead of dropping it.
     const held = this.backlog.get(userId) ?? [];
     held.push(evt);
     while (held.length > 100) held.shift();
     this.backlog.set(userId, held);
   }
 
-  /**
-   * Long-poll fallback for environments where the SSE stream is blocked or
-   * buffered by a proxy. Returns as soon as an event is available.
-   */
-  poll(userId: string, timeoutMs = 20_000, sync = false): Promise<RelayEvent[]> {
-    // Pollers hold no socket, so refresh their liveness stamp here — otherwise
-    // the offline sweeper would evict an actively polling student.
-    const self = this.users.get(userId);
-    const wasConnected = this.isConnected(userId);
-    this.pollSessions.set(userId, Date.now());
-    if (self) {
-      self.createdAt = Date.now();
-      // Cancel the grace timer armed when the (now dead) SSE dropped.
-      if (self.offlineTimer) {
-        clearTimeout(self.offlineTimer);
-        self.offlineTimer = null;
-      }
-    }
-    // The client chose this transport, so a stale SSE listener from the same
-    // session must stop swallowing events into a socket nobody is reading.
-    if (this.listeners.has(userId)) {
-      this.listeners.delete(userId);
-      this.broadcastPresence();
-    }
-    if (!wasConnected) this.broadcastPresence();
-
-    const queued = this.backlog.get(userId);
-    if (sync && self) {
-      // First poll after a transport switch: replay the whole room state so a
-      // stalled stream cannot leave the client believing it is still in the
-      // lobby (or missing a partner/messages that arrived while it was blind).
-      this.backlog.delete(userId);
-      const hello = this.hello(self);
-      this.drain();
-      return Promise.resolve([hello, ...(queued ?? [])]);
-    }
-    if (queued && queued.length) {
-      this.backlog.delete(userId);
-      return Promise.resolve(queued);
-    }
-    const existing = this.waiters.get(userId);
-    if (existing) {
-      clearTimeout(existing.timer);
-      this.waiters.delete(userId);
-      existing.resolve([]);
-    }
-    return new Promise<RelayEvent[]>((resolve) => {
-      const timer = setTimeout(() => {
-        this.waiters.delete(userId);
-        resolve([]);
-      }, timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
-      this.waiters.set(userId, { resolve, timer });
-      if (this.users.get(userId)?.state === "queue") this.drain();
-    });
-  }
-
-  detachPoll(userId: string): void {
-    const waiter = this.waiters.get(userId);
-    if (waiter) {
-      clearTimeout(waiter.timer);
-      this.waiters.delete(userId);
-      waiter.resolve([]);
-    }
-    this.pollSessions.delete(userId);
-    if (this.listeners.has(userId)) return;
-
-    const user = this.users.get(userId);
-    if (user) {
-      if (user.offlineTimer) clearTimeout(user.offlineTimer);
-      user.offlineTimer = setTimeout(() => this.offline(userId), DISCONNECT_GRACE_MS);
-    }
-    this.broadcastPresence();
+  takeOutbox(): RelayOutbox {
+    const outbox = { events: this.backlog, roomPurges: this.roomPurges };
+    this.backlog = new Map();
+    this.roomPurges = new Map();
+    return outbox;
   }
 
   private releaseTransport(userId: string): void {
-    const waiter = this.waiters.get(userId);
-    if (waiter) {
-      clearTimeout(waiter.timer);
-      this.waiters.delete(userId);
-      waiter.resolve([]);
-    }
     this.backlog.delete(userId);
   }
 
   private isConnected(userId: string): boolean {
     const pollAt = this.pollSessions.get(userId);
-    return (
-      this.listeners.has(userId) ||
-      this.waiters.has(userId) ||
-      (pollAt !== undefined && Date.now() - pollAt <= 35_000)
-    );
+    return pollAt !== undefined && Date.now() - pollAt <= 35_000;
   }
 
   counts(): Counts {
@@ -457,12 +407,7 @@ class Relay {
   private broadcastPresence(): void {
     const evt: RelayEvent = { type: "presence", ...this.counts() };
     const users = [...this.users.values()];
-    const ids = new Set<string>([
-      ...this.listeners.keys(),
-      ...this.waiters.keys(),
-      ...this.pollSessions.keys(),
-      ...this.backlog.keys(),
-    ]);
+    const ids = new Set<string>([...this.pollSessions.keys(), ...this.backlog.keys()]);
     for (const id of ids) this.emitTo(id, evt);
     for (const id of ids) {
       const user = this.users.get(id);
@@ -560,10 +505,8 @@ class Relay {
       id: randomBytes(9).toString("hex"),
       fromId,
       toId,
-      timer: null,
+      createdAt: Date.now(),
     };
-    invite.timer = setTimeout(() => this.expireInvite(invite.id), INVITE_TTL_MS);
-    if (typeof invite.timer.unref === "function") invite.timer.unref();
     this.invites.set(invite.id, invite);
     this.inviteByUser.set(fromId, invite.id);
     this.inviteByUser.set(toId, invite.id);
@@ -632,7 +575,6 @@ class Relay {
   }
 
   private clearInvite(invite: Invite): void {
-    if (invite.timer) clearTimeout(invite.timer);
     this.invites.delete(invite.id);
     if (this.inviteByUser.get(invite.fromId) === invite.id) {
       this.inviteByUser.delete(invite.fromId);
@@ -774,22 +716,7 @@ class Relay {
       const b = this.users.get(bId);
       if (a && b) this.pair(a, b);
     }
-    // Re-arm the queue so a repeat-pair penalty cannot leave participants stalled.
-    if (this.queue.filter((userId) => this.isConnected(userId)).length >= 2) {
-      this.scheduleDrain(6500);
-    }
     this.broadcastPresence();
-  }
-
-  private drainTimer: ReturnType<typeof setTimeout> | null = null;
-
-  private scheduleDrain(delay: number): void {
-    if (this.drainTimer) return;
-    this.drainTimer = setTimeout(() => {
-      this.drainTimer = null;
-      this.drain();
-    }, delay);
-    if (typeof this.drainTimer.unref === "function") this.drainTimer.unref();
   }
 
   private pair(a: User, b: User): void {
@@ -829,6 +756,7 @@ class Relay {
       });
       this.emitTo(u.id, {
         type: "system",
+        roomId,
         text:
           isDemo && u === human
             ? "Demo partner joined. It uses saved matching replies and isn't a real participant."
@@ -837,6 +765,7 @@ class Relay {
       if (switchingFromDemo.has(u)) {
         this.emitTo(u.id, {
           type: "toast",
+          roomId,
           message: "A real person is ready — connecting you now…",
         });
       }
@@ -882,13 +811,19 @@ class Relay {
     ctx.room.messages.push(entry);
     if (ctx.room.messages.length > 240) ctx.room.messages.shift();
 
-    const view: RelayEvent = { type: "msg", ...this.entryView(u, entry), cid: cid ?? null };
+    const view: RelayEvent = {
+      type: "msg",
+      ...this.entryView(u, entry),
+      cid: cid ?? null,
+      roomId: ctx.room.id,
+    };
     this.emitTo(u.id, view);
     this.emitTo(ctx.partner.id, {
       type: "msg",
       ...this.entryView(ctx.partner, entry),
+      roomId: ctx.room.id,
     });
-    this.emitTo(u.id, { type: "delivered", ids: [entry.id] });
+    this.emitTo(u.id, { type: "delivered", ids: [entry.id], roomId: ctx.room.id });
     this.stopTyping(u.id);
     if (ctx.partner.isBot) this.botSay(ctx.partner, u, trimmed);
   }
@@ -901,20 +836,14 @@ class Relay {
     u.lastTypingAt = now;
     const ctx = this.roomOf(u);
     if (!ctx) return;
-    this.emitTo(ctx.partner.id, { type: "typing", on: true });
-    if (u.typingTimer) clearTimeout(u.typingTimer);
-    u.typingTimer = setTimeout(() => this.stopTyping(userId), 4200);
+    this.emitTo(ctx.partner.id, { type: "typing", on: true, roomId: ctx.room.id });
   }
 
   stopTyping(userId: string): void {
     const u = this.users.get(userId);
     if (!u) return;
-    if (u.typingTimer) {
-      clearTimeout(u.typingTimer);
-      u.typingTimer = null;
-    }
     const ctx = this.roomOf(u);
-    if (ctx) this.emitTo(ctx.partner.id, { type: "typing", on: false });
+    if (ctx) this.emitTo(ctx.partner.id, { type: "typing", on: false, roomId: ctx.room.id });
     u.lastTypingAt = 0;
   }
 
@@ -922,7 +851,7 @@ class Relay {
     const u = this.users.get(userId);
     if (!u) return;
     const ctx = this.roomOf(u);
-    if (ctx) this.emitTo(ctx.partner.id, { type: "read" });
+    if (ctx) this.emitTo(ctx.partner.id, { type: "read", roomId: ctx.room.id });
   }
 
   /** Skip — end this room and immediately re-enter the queue. */
@@ -977,8 +906,6 @@ class Relay {
       blocked: new Set(),
       queueSince: 0,
       lastTypingAt: 0,
-      typingTimer: null,
-      offlineTimer: null,
       createdAt: Date.now(),
       isBot: true,
     };
@@ -989,60 +916,32 @@ class Relay {
 
   /* ── scripted demo partner ─────────────────────────────────────────────── */
 
-  private botTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
-
-  private armBot(bot: User, fn: () => void, delay: number): void {
-    const list = this.botTimers.get(bot.id) ?? [];
-    const handle = setTimeout(() => {
-      const rest = this.botTimers.get(bot.id) ?? [];
-      this.botTimers.set(
-        bot.id,
-        rest.filter((t) => t !== handle),
-      );
-      fn();
-    }, delay);
-    list.push(handle);
-    this.botTimers.set(bot.id, list);
-  }
-
   private clearBot(bot: User): void {
-    for (const t of this.botTimers.get(bot.id) ?? []) clearTimeout(t);
-    this.botTimers.delete(bot.id);
     this.users.delete(bot.id);
   }
 
   private botSay(bot: User, human: User, incomingText?: string): void {
-    const alive = () => human.state === "chat" && human.partnerId === bot.id;
+    if (human.state !== "chat" || human.partnerId !== bot.id || !human.roomId) return;
+    const room = this.rooms.get(human.roomId);
+    if (!room) return;
 
-    this.emitTo(human.id, { type: "typing", on: true });
-    this.armBot(
-      bot,
-      () => {
-        if (!alive()) return;
-        const room = human.roomId ? this.rooms.get(human.roomId) : null;
-        if (!room) return;
+    const entry: ChatEntry = {
+      id: randomBytes(5).toString("hex"),
+      kind: "msg",
+      from: bot.id,
+      text: incomingText ? demoReply(incomingText) : DEMO_WELCOME,
+      ts: Date.now(),
+    };
+    room.messages.push(entry);
+    if (room.messages.length > 240) room.messages.shift();
 
-        this.emitTo(human.id, { type: "typing", on: false });
-
-        const entry: ChatEntry = {
-          id: randomBytes(5).toString("hex"),
-          kind: "msg",
-          from: bot.id,
-          text: incomingText ? demoReply(incomingText) : DEMO_WELCOME,
-          ts: Date.now(),
-        };
-        room.messages.push(entry);
-        if (room.messages.length > 240) room.messages.shift();
-
-        this.emitTo(human.id, { type: "msg", ...this.entryView(human, entry) });
-        this.emitTo(human.id, { type: "delivered", ids: [entry.id] });
-        // the partner "reads" whatever you sent
-        this.armBot(bot, () => {
-          if (alive()) this.emitTo(human.id, { type: "read" });
-        }, 700);
-      },
-      900 + Math.floor(Math.random() * 700),
-    );
+    this.emitTo(human.id, {
+      type: "msg",
+      ...this.entryView(human, entry),
+      roomId: room.id,
+    });
+    this.emitTo(human.id, { type: "delivered", ids: [entry.id], roomId: room.id });
+    this.emitTo(human.id, { type: "read", roomId: room.id });
   }
 
   /** End chat — return to the lobby. */
@@ -1092,6 +991,11 @@ class Relay {
       return;
     }
     const { room, partner } = ctx;
+    for (const user of [u.id, partner.id]) {
+      const rooms = this.roomPurges.get(user) ?? new Set<string>();
+      rooms.add(room.id);
+      this.roomPurges.set(user, rooms);
+    }
     this.releaseTransport(u.id);
     this.releaseTransport(partner.id);
     this.rooms.delete(room.id);
@@ -1125,11 +1029,7 @@ class Relay {
   private offline(userId: string): void {
     const u = this.users.get(userId);
     if (!u) return;
-    if (this.isConnected(userId)) {
-      if (u.offlineTimer) clearTimeout(u.offlineTimer);
-      u.offlineTimer = null;
-      return;
-    }
+    if (this.isConnected(userId)) return;
     this.removeUser(u, "disconnected");
   }
 
@@ -1147,11 +1047,8 @@ class Relay {
     this.queue = this.queue.filter((id) => id !== userId);
     u.demoWaiting = false;
     if (u.state === "chat") this.release(u, reason);
-    if (u.typingTimer) clearTimeout(u.typingTimer);
-    if (u.offlineTimer) clearTimeout(u.offlineTimer);
     this.users.delete(u.id);
     this.byToken.delete(u.token);
-    this.listeners.delete(userId);
     this.pollSessions.delete(userId);
     this.releaseTransport(userId);
     this.broadcastPresence();
@@ -1159,6 +1056,10 @@ class Relay {
 
   heartbeat(): void {
     const now = Date.now();
+    for (const invite of this.invites.values()) {
+      if (now - invite.createdAt >= INVITE_TTL_MS) this.expireInvite(invite.id);
+    }
+
     let presenceChanged = false;
     for (const [userId, polledAt] of this.pollSessions) {
       if (now - polledAt > 35_000) {
@@ -1170,25 +1071,157 @@ class Relay {
 
     for (const u of [...this.users.values()]) {
       if (u.isBot) continue; // bots are cleaned up with their room
+      if (u.lastTypingAt && now - u.lastTypingAt >= 4200) this.stopTyping(u.id);
       if (this.isConnected(u.id)) continue;
-      if (u.offlineTimer) continue;
-      if (now - u.createdAt > 60_000) this.offline(u.id);
+      if (now - u.createdAt > DISCONNECT_GRACE_MS) this.offline(u.id);
+    }
+    if (this.queue.length >= 2) this.drain();
+  }
+}
+
+/* ── shared, short-lived Redis state ─────────────────────────────────────── */
+
+export class RelayConfigurationError extends Error {}
+export class RelayBusyError extends Error {}
+
+let redisClient: Redis | null = null;
+const relay = new Relay();
+const unlockScript =
+  'if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end';
+const commitScript = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+local ttl = tonumber(ARGV[3])
+local userCount = tonumber(ARGV[4])
+for i = 1, userCount do
+  local queueKey = KEYS[i + 2]
+  local events = cjson.decode(ARGV[5 + (i - 1) * 2])
+  local purges = cjson.decode(ARGV[6 + (i - 1) * 2])
+  if #purges > 0 then
+    local queued = redis.call("LRANGE", queueKey, 0, -1)
+    redis.call("DEL", queueKey)
+    for _, raw in ipairs(queued) do
+      local event = cjson.decode(raw)
+      local remove = false
+      for _, roomId in ipairs(purges) do
+        if event.roomId == roomId then
+          remove = true
+          break
+        end
+      end
+      if not remove then redis.call("RPUSH", queueKey, raw) end
+    end
+  end
+  for _, event in ipairs(events) do
+    redis.call("RPUSH", queueKey, cjson.encode(event))
+  end
+  if redis.call("LLEN", queueKey) > 0 then
+    redis.call("LTRIM", queueKey, -100, -1)
+    redis.call("EXPIRE", queueKey, ttl)
+  end
+end
+redis.call("SET", KEYS[2], ARGV[2], "EX", ttl)
+redis.call("DEL", KEYS[1])
+return 1
+`;
+const drainEventsScript = `
+local events = redis.call("LRANGE", KEYS[1], 0, -1)
+redis.call("DEL", KEYS[1])
+return events
+`;
+
+function eventQueueKey(userId: string): string {
+  return `${RELAY_NAMESPACE}:events:${userId}`;
+}
+
+function getRedis(): Redis {
+  const url =
+    process.env.UPSTASH_REDIS_REST_URL?.trim() ||
+    process.env.KV_REST_API_URL?.trim();
+  const token =
+    process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ||
+    process.env.KV_REST_API_TOKEN?.trim();
+
+  if (!url || !token) {
+    throw new RelayConfigurationError(
+      "Set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN, or KV_REST_API_URL and KV_REST_API_TOKEN, to enable the shared relay.",
+    );
+  }
+  return (redisClient ??= new Redis({ url, token }));
+}
+
+async function acquireLock(client: Redis, lockToken: string): Promise<void> {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    const acquired = await client.set(LOCK_KEY, lockToken, { nx: true, px: LOCK_TTL_MS });
+    if (acquired === "OK") return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new RelayBusyError("Relay is busy. Please retry shortly.");
+}
+
+export async function withRelay<T>(operation: (relay: Relay) => T | Promise<T>): Promise<T> {
+  const client = getRedis();
+  const lockToken = randomBytes(18).toString("hex");
+  await acquireLock(client, lockToken);
+  let lockHeld = true;
+
+  try {
+    const stored = await client.get<unknown>(STATE_KEY);
+    const snapshot = typeof stored === "string" ? JSON.parse(stored) as unknown : stored;
+    relay.restoreState(snapshot);
+    relay.heartbeat();
+    const result = await operation(relay);
+    const outbox = relay.takeOutbox();
+    const userIds = new Set([...outbox.events.keys(), ...outbox.roomPurges.keys()]);
+    const keys = [LOCK_KEY, STATE_KEY, ...[...userIds].map(eventQueueKey)];
+    const args = [
+      lockToken,
+      JSON.stringify(relay.exportState()),
+      String(STATE_TTL_SECONDS),
+      String(userIds.size),
+    ];
+    for (const userId of userIds) {
+      args.push(
+        JSON.stringify(outbox.events.get(userId) ?? []),
+        JSON.stringify([...(outbox.roomPurges.get(userId) ?? [])]),
+      );
+    }
+    const committed = await client.createScript<number>(commitScript).eval(keys, args);
+    if (committed !== 1) {
+      throw new RelayBusyError("Relay lock expired before the operation could be saved.");
+    }
+    lockHeld = false;
+    return result;
+  } finally {
+    if (lockHeld) {
+      await client.createScript<number>(unlockScript).eval([LOCK_KEY], [lockToken]);
     }
   }
 }
 
-/* ── singleton ────────────────────────────────────────────────────────────── */
-
-const g = globalThis as typeof globalThis & { __pstuRelay?: Relay };
-export const relay: Relay = g.__pstuRelay ?? (g.__pstuRelay = new Relay());
-
-if (!g.__pstuRelayHeartbeat) {
-  g.__pstuRelayHeartbeat = setInterval(() => relay.heartbeat(), 20_000);
-  // Never hold the process open just for housekeeping.
-  if (typeof g.__pstuRelayHeartbeat.unref === "function") g.__pstuRelayHeartbeat.unref();
+export async function drainRelayEvents(userId: string): Promise<RelayEvent[]> {
+  const rawEvents = await getRedis()
+    .createScript<unknown[]>(drainEventsScript)
+    .eval([eventQueueKey(userId)], []);
+  return rawEvents.map((event) => {
+    const parsed: unknown = typeof event === "string" ? JSON.parse(event) : event;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("The shared relay event queue contains an invalid event.");
+    }
+    return parsed as RelayEvent;
+  });
 }
 
-declare global {
-  // eslint-disable-next-line no-var
-  var __pstuRelayHeartbeat: ReturnType<typeof setInterval> | undefined;
+export function relayErrorResponse(error: unknown): Response {
+  const message =
+    error instanceof RelayConfigurationError || error instanceof RelayBusyError
+      ? error.message
+      : "The shared relay is temporarily unavailable. Please retry shortly.";
+  if (!(error instanceof RelayConfigurationError || error instanceof RelayBusyError)) {
+    console.error("[relay] Shared Redis relay operation failed.", error);
+  }
+  return Response.json(
+    { error: message },
+    { status: 503, headers: { "Cache-Control": "no-store" } },
+  );
 }
