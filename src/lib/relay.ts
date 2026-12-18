@@ -9,15 +9,25 @@
  * Next.js server process shares one queue and one presence set.
  * ─────────────────────────────────────────────────────────────────────────────
  */
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import {
+  containsProfanity,
+  MESSAGE_MODERATION_WARNING,
+} from "@/lib/profanityFilter";
 
-export type FilterMode = "any" | "faculty" | "session";
 export type UserState = "lobby" | "queue" | "chat";
 
 export interface Counts {
   online: number;
   searching: number;
   chatting: number;
+}
+
+export interface DirectoryEntry {
+  id: string;
+  alias: string;
+  note: string;
+  state: UserState;
 }
 
 export interface RelayEvent {
@@ -37,15 +47,12 @@ interface ChatEntry {
 interface User {
   id: string;
   token: string;
-  rollHash: string;
-  faculty: string;
-  session: string;
-  programme?: string;
   alias: string;
   anonId: string;
+  note: string;
+  hasPledged: boolean;
   state: UserState;
-  filter: FilterMode;
-  share: boolean;
+  demoWaiting: boolean;
   roomId: string | null;
   partnerId: string | null;
   lastPartner: string | null;
@@ -58,6 +65,13 @@ interface User {
   createdAt: number;
   /** Scripted demo partner—never counted as a real student. */
   isBot?: boolean;
+}
+
+interface Invite {
+  id: string;
+  fromId: string;
+  toId: string;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 const DEMO_WELCOME =
@@ -77,7 +91,7 @@ const DEMO_REPLY_RULES: { keywords: string[]; reply: string }[] = [
   {
     keywords: ["roll", "verify", "verification", "verified", "eligibility", "eligible", "রোল", "যাচাই", "ভেরিফাই"],
     reply:
-      "Your roll number is used to verify PSTU eligibility and isn't shown to your chat partner. After verification, choose Find a chat to meet another verified student.",
+      "No roll number or faculty details are collected. Choose Find a chat to meet someone anonymously.",
   },
   {
     keywords: ["end", "leave", "exit", "skip", "next", "block", "বের", "শেষ", "ব্লক"],
@@ -107,12 +121,12 @@ const DEMO_REPLY_RULES: { keywords: string[]; reply: string }[] = [
   {
     keywords: ["find", "start", "match", "matching", "queue", "partner", "chat", "connect", "site", "website", "use", "কিভাবে", "কীভাবে", "খুঁজ", "ম্যাচ", "চ্যাট", "শুরু"],
     reply:
-      "Choose Find a chat in the sidebar to match with another verified PSTU student. If nobody is waiting, a demo partner joins after a short wait.",
+      "Choose Find a chat to wait for someone. A demo partner is optional, and the real queue keeps running while you chat with the demo.",
   },
   {
     keywords: ["hello", "hi", "hey", "salam", "assalamu", "হ্যালো", "হাই", "সালাম"],
     reply:
-      "Hi! I can answer common questions about finding a chat, roll verification, privacy, or leaving a conversation. What would you like to know?",
+      "Hi! I can answer common questions about finding a chat, anonymity, privacy, or leaving a conversation. What would you like to know?",
   },
 ];
 
@@ -135,7 +149,7 @@ function demoReply(message: string): string {
     }
   }
 
-  return "I couldn't match that to a saved question. Try asking about finding a chat, roll verification, privacy, or ending a conversation.";
+  return "I couldn't match that to a saved question. Try asking about finding a chat, anonymity, privacy, or ending a conversation.";
 }
 
 interface Room {
@@ -157,21 +171,14 @@ const HANDLES = [
   "Kirtankhola", "Shrimp", "Heron", "Osprey", "Barguna", "Kawlata",
 ];
 
+const DISCONNECT_GRACE_MS = 60_000;
+const INVITE_TTL_MS = 30_000;
+const NOTE_MAX_LENGTH = 160;
+
 function makeAlias(): { alias: string; anonId: string } {
   const anonId = String(Math.floor(1000 + Math.random() * 9000));
   const handle = HANDLES[Math.floor(Math.random() * HANDLES.length)];
   return { alias: `${handle} #${anonId}`, anonId };
-}
-
-export function hashRoll(roll: string): string {
-  const pepper = process.env.AUTH_PEPPER || "pstu-anon-relay::v1";
-  return createHash("sha256").update(`${pepper}::${roll}`).digest("hex");
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
 /* ── engine ───────────────────────────────────────────────────────────────── */
@@ -182,44 +189,23 @@ class Relay {
   private rooms = new Map<string, Room>();
   private queue: string[] = [];
   private listeners = new Map<string, Set<Send>>();
+  private pollSessions = new Map<string, number>();
+  private invites = new Map<string, Invite>();
+  private inviteByUser = new Map<string, string>();
 
   /* ── accounts ──────────────────────────────────────────────────────────── */
 
-  createSession(input: {
-    rollHash: string;
-    faculty: string;
-    session: string;
-    programme?: string;
-  }): { token: string; user: User } {
-    // Re-use the session if the same verified roll re-authenticates, so a
-    // refresh does not orphan a partner mid-chat.
-    for (const u of this.users.values()) {
-      if (safeEqual(u.rollHash, input.rollHash)) {
-        this.release(u, "disconnected");
-        u.faculty = input.faculty;
-        u.session = input.session;
-        u.programme = input.programme;
-        u.state = "lobby";
-        u.filter = "any";
-        u.share = false;
-        u.createdAt = Date.now();
-        return { token: u.token, user: u };
-      }
-    }
-
+  createSession(): { token: string; user: User } {
     const { alias, anonId } = makeAlias();
     const user: User = {
       id: randomBytes(9).toString("hex"),
       token: randomBytes(24).toString("hex"),
-      rollHash: input.rollHash,
-      faculty: input.faculty,
-      session: input.session,
-      programme: input.programme,
       alias,
       anonId,
+      note: "",
+      hasPledged: false,
       state: "lobby",
-      filter: "any",
-      share: false,
+      demoWaiting: false,
       roomId: null,
       partnerId: null,
       lastPartner: null,
@@ -241,11 +227,23 @@ class Relay {
     return this.byToken.get(token) ?? null;
   }
 
+  hasPledged(userId: string): boolean {
+    return this.users.get(userId)?.hasPledged === true;
+  }
+
+  pledge(userId: string): boolean {
+    const user = this.users.get(userId);
+    if (!user || user.isBot) return false;
+    user.hasPledged = true;
+    return true;
+  }
+
   /* ── presence transport ────────────────────────────────────────────────── */
 
   attach(userId: string, send: Send): void {
     // The stream now delivers live — don't replay held events on top of `hello`.
     this.releaseTransport(userId);
+    this.pollSessions.delete(userId);
 
     const set = this.listeners.get(userId) ?? new Set<Send>();
     set.add(send);
@@ -256,7 +254,9 @@ class Relay {
       clearTimeout(u.offlineTimer);
       u.offlineTimer = null;
     }
+    if (u) u.createdAt = Date.now();
     this.broadcastPresence();
+    if (u?.state === "queue") this.drain();
   }
 
   detach(userId: string, send: Send): void {
@@ -269,7 +269,8 @@ class Relay {
     // Grace window so an EventSource auto-reconnect does not drop a live chat.
     if (this.listeners.has(userId)) return;
     if (u.offlineTimer) clearTimeout(u.offlineTimer);
-    u.offlineTimer = setTimeout(() => this.offline(userId), 8000);
+    u.offlineTimer = setTimeout(() => this.offline(userId), DISCONNECT_GRACE_MS);
+    this.broadcastPresence();
   }
 
   /** Pollers that are currently parked inside a long-poll request. */
@@ -319,6 +320,8 @@ class Relay {
     // Pollers hold no socket, so refresh their liveness stamp here — otherwise
     // the offline sweeper would evict an actively polling student.
     const self = this.users.get(userId);
+    const wasConnected = this.isConnected(userId);
+    this.pollSessions.set(userId, Date.now());
     if (self) {
       self.createdAt = Date.now();
       // Cancel the grace timer armed when the (now dead) SSE dropped.
@@ -333,6 +336,7 @@ class Relay {
       this.listeners.delete(userId);
       this.broadcastPresence();
     }
+    if (!wasConnected) this.broadcastPresence();
 
     const queued = this.backlog.get(userId);
     if (sync && self) {
@@ -340,7 +344,9 @@ class Relay {
       // stalled stream cannot leave the client believing it is still in the
       // lobby (or missing a partner/messages that arrived while it was blind).
       this.backlog.delete(userId);
-      return Promise.resolve([this.hello(self), ...(queued ?? [])]);
+      const hello = this.hello(self);
+      this.drain();
+      return Promise.resolve([hello, ...(queued ?? [])]);
     }
     if (queued && queued.length) {
       this.backlog.delete(userId);
@@ -359,7 +365,26 @@ class Relay {
       }, timeoutMs);
       if (typeof timer.unref === "function") timer.unref();
       this.waiters.set(userId, { resolve, timer });
+      if (this.users.get(userId)?.state === "queue") this.drain();
     });
+  }
+
+  detachPoll(userId: string): void {
+    const waiter = this.waiters.get(userId);
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this.waiters.delete(userId);
+      waiter.resolve([]);
+    }
+    this.pollSessions.delete(userId);
+    if (this.listeners.has(userId)) return;
+
+    const user = this.users.get(userId);
+    if (user) {
+      if (user.offlineTimer) clearTimeout(user.offlineTimer);
+      user.offlineTimer = setTimeout(() => this.offline(userId), DISCONNECT_GRACE_MS);
+    }
+    this.broadcastPresence();
   }
 
   private releaseTransport(userId: string): void {
@@ -372,23 +397,93 @@ class Relay {
     this.backlog.delete(userId);
   }
 
+  private isConnected(userId: string): boolean {
+    const pollAt = this.pollSessions.get(userId);
+    return (
+      this.listeners.has(userId) ||
+      this.waiters.has(userId) ||
+      (pollAt !== undefined && Date.now() - pollAt <= 35_000)
+    );
+  }
+
   counts(): Counts {
+    const chatting = [...this.rooms.values()].reduce((total, room) => {
+      const a = this.users.get(room.a);
+      const b = this.users.get(room.b);
+      return (
+        total +
+        Number(Boolean(a && !a.isBot && this.isConnected(a.id))) +
+        Number(Boolean(b && !b.isBot && this.isConnected(b.id)))
+      );
+    }, 0);
     return {
-      // bots hold no socket, so open connections are always real students
-      online: this.listeners.size,
-      searching: this.queue.length,
-      chatting: this.rooms.size,
+      online: [...this.users.values()].filter((user) => !user.isBot && this.isConnected(user.id))
+        .length,
+      searching: this.queue.filter((userId) => this.isConnected(userId)).length,
+      chatting,
     };
+  }
+
+  private directoryFor(userId: string): DirectoryEntry[] {
+    return [...this.users.values()]
+      .filter(
+        (user) =>
+          user.id !== userId &&
+          !user.isBot &&
+          this.isConnected(user.id) &&
+          user.note.trim().length > 0 &&
+          !containsProfanity(user.note),
+      )
+      .map(({ id, alias, note, state }) => ({ id, alias, note, state }));
+  }
+
+  private inviteView(invite: Invite, userId: string) {
+    if (invite.toId === userId) {
+      const sender = this.users.get(invite.fromId);
+      if (!sender) return null;
+      return {
+        id: invite.id,
+        fromId: sender.id,
+        alias: sender.alias,
+        note: sender.note,
+      };
+    }
+
+    const target = this.users.get(invite.toId);
+    if (!target) return null;
+    return { id: invite.id, targetId: target.id, alias: target.alias };
   }
 
   private broadcastPresence(): void {
     const evt: RelayEvent = { type: "presence", ...this.counts() };
+    const users = [...this.users.values()];
     const ids = new Set<string>([
       ...this.listeners.keys(),
       ...this.waiters.keys(),
+      ...this.pollSessions.keys(),
       ...this.backlog.keys(),
     ]);
     for (const id of ids) this.emitTo(id, evt);
+    for (const id of ids) {
+      const user = this.users.get(id);
+      if (!user || user.isBot) continue;
+      const directory = users
+        .filter(
+          (entry) =>
+            entry.id !== id &&
+            !entry.isBot &&
+            this.isConnected(entry.id) &&
+            entry.note.trim().length > 0 &&
+            !containsProfanity(entry.note),
+        )
+        .map(({ id: entryId, alias, note, state }) => ({
+          id: entryId,
+          alias,
+          note,
+          state,
+        }));
+      this.emitTo(id, { type: "directory", users: directory });
+    }
   }
 
   hello(user: User): RelayEvent {
@@ -397,16 +492,22 @@ class Relay {
       you: {
         alias: user.alias,
         anonId: user.anonId,
-        faculty: user.faculty,
-        session: user.session,
-        programme: user.programme,
         state: user.state,
-        filter: user.filter,
-        share: user.share,
       },
+      note: user.note,
+      users: this.directoryFor(user.id),
       counts: this.counts(),
       queueSince: user.queueSince || null,
     };
+    const inviteId = this.inviteByUser.get(user.id);
+    const invite = inviteId ? this.invites.get(inviteId) : null;
+    if (invite) {
+      const view = this.inviteView(invite, user.id);
+      if (view) {
+        if (invite.toId === user.id) evt.incomingInvite = view;
+        else evt.outgoingInvite = view;
+      }
+    }
     if (user.state === "chat" && user.roomId) {
       const room = this.rooms.get(user.roomId);
       const partner = user.partnerId ? this.users.get(user.partnerId) : null;
@@ -419,14 +520,153 @@ class Relay {
     return evt;
   }
 
+  setNote(userId: string, value: string): string | null {
+    const user = this.users.get(userId);
+    if (!user || user.isBot) return null;
+
+    const note = value
+      .replace(/[\u0000-\u001F\u007F]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, NOTE_MAX_LENGTH);
+    if (containsProfanity(note)) return null;
+
+    user.note = note;
+    if (!note) this.cancelPendingInvite(userId);
+    this.emitTo(userId, { type: "note_updated", note: user.note });
+    this.broadcastPresence();
+    return user.note;
+  }
+
+  sendInvite(fromId: string, toId: string): string | null {
+    const from = this.users.get(fromId);
+    const target = this.users.get(toId);
+    if (!from || !target || from.isBot || target.isBot || fromId === toId) {
+      return "That person is no longer available.";
+    }
+    if (!this.isConnected(fromId) || !this.isConnected(toId)) {
+      return "That person is no longer connected.";
+    }
+    if (!target.note.trim() || containsProfanity(target.note)) {
+      return "That person is no longer sharing a note.";
+    }
+    if (from.state === "chat" || from.roomId) return "You are already in a chat.";
+    if (target.state === "chat" || target.roomId) return "That person is already in a chat.";
+    if (!this.compatible(from, target)) return "You cannot invite this person.";
+    if (this.inviteByUser.has(fromId)) return "You already have a pending invite.";
+    if (this.inviteByUser.has(toId)) return "That person already has a pending invite.";
+
+    const invite: Invite = {
+      id: randomBytes(9).toString("hex"),
+      fromId,
+      toId,
+      timer: null,
+    };
+    invite.timer = setTimeout(() => this.expireInvite(invite.id), INVITE_TTL_MS);
+    if (typeof invite.timer.unref === "function") invite.timer.unref();
+    this.invites.set(invite.id, invite);
+    this.inviteByUser.set(fromId, invite.id);
+    this.inviteByUser.set(toId, invite.id);
+
+    this.emitTo(fromId, {
+      type: "invite_sent",
+      invite: { id: invite.id, targetId: target.id, alias: target.alias },
+    });
+    this.emitTo(toId, {
+      type: "invite_received",
+      invite: { id: invite.id, fromId: from.id, alias: from.alias, note: from.note },
+    });
+    return null;
+  }
+
+  respondInvite(userId: string, inviteId: string, accept: boolean): string | null {
+    const invite = this.invites.get(inviteId);
+    if (!invite || invite.toId !== userId) return "That invite is no longer available.";
+
+    this.clearInvite(invite);
+    const sender = this.users.get(invite.fromId);
+    const recipient = this.users.get(invite.toId);
+
+    if (!accept) {
+      this.emitTo(invite.fromId, { type: "invite_declined", inviteId });
+      this.emitTo(invite.toId, { type: "invite_resolved", inviteId });
+      return null;
+    }
+
+    if (
+      !sender ||
+      !recipient ||
+      !this.isConnected(sender.id) ||
+      !this.isConnected(recipient.id) ||
+      !recipient.note.trim() ||
+      containsProfanity(recipient.note) ||
+      sender.state === "chat" ||
+      recipient.state === "chat" ||
+      sender.roomId ||
+      recipient.roomId ||
+      !this.compatible(sender, recipient)
+    ) {
+      this.emitTo(invite.fromId, { type: "invite_unavailable", inviteId });
+      this.emitTo(invite.toId, { type: "invite_resolved", inviteId });
+      return "The other person is no longer available.";
+    }
+
+    this.queue = this.queue.filter((id) => id !== sender.id && id !== recipient.id);
+    sender.demoWaiting = false;
+    recipient.demoWaiting = false;
+    sender.queueSince = 0;
+    recipient.queueSince = 0;
+    this.pair(sender, recipient);
+    this.broadcastPresence();
+    return null;
+  }
+
+  cancelInvite(userId: string, inviteId: string): void {
+    const invite = this.invites.get(inviteId);
+    if (!invite || (invite.fromId !== userId && invite.toId !== userId)) return;
+
+    this.clearInvite(invite);
+    const otherId = invite.fromId === userId ? invite.toId : invite.fromId;
+    this.emitTo(userId, { type: "invite_resolved", inviteId });
+    this.emitTo(otherId, { type: "invite_cancelled", inviteId });
+  }
+
+  private clearInvite(invite: Invite): void {
+    if (invite.timer) clearTimeout(invite.timer);
+    this.invites.delete(invite.id);
+    if (this.inviteByUser.get(invite.fromId) === invite.id) {
+      this.inviteByUser.delete(invite.fromId);
+    }
+    if (this.inviteByUser.get(invite.toId) === invite.id) {
+      this.inviteByUser.delete(invite.toId);
+    }
+  }
+
+  private expireInvite(inviteId: string): void {
+    const invite = this.invites.get(inviteId);
+    if (!invite) return;
+
+    this.clearInvite(invite);
+    this.emitTo(invite.fromId, { type: "invite_expired", inviteId });
+    this.emitTo(invite.toId, { type: "invite_resolved", inviteId });
+  }
+
+  private cancelPendingInvite(userId: string): void {
+    const inviteId = this.inviteByUser.get(userId);
+    const invite = inviteId ? this.invites.get(inviteId) : null;
+    if (!invite) return;
+
+    this.clearInvite(invite);
+    const otherId = invite.fromId === userId ? invite.toId : invite.fromId;
+    this.emitTo(userId, { type: "invite_resolved", inviteId: invite.id });
+    this.emitTo(otherId, { type: "invite_unavailable", inviteId: invite.id });
+  }
+
   private partnerView(me: User, p: User): Record<string, unknown> {
-    const shared = me.share && p.share;
     return {
       alias: p.alias,
       anonId: p.anonId,
       isDemo: Boolean(p.isBot),
-      ...(shared ? { faculty: p.faculty, session: p.session, programme: p.programme } : {}),
-      shared,
     };
   }
 
@@ -443,86 +683,39 @@ class Relay {
 
   /* ── matchmaking ───────────────────────────────────────────────────────── */
 
-  enqueue(userId: string, filter: FilterMode): void {
+  enqueue(userId: string): void {
     const u = this.users.get(userId);
-    if (!u || u.state === "chat") return;
-    u.filter = filter;
+    if (!u || (u.state === "chat" && !u.demoWaiting)) return;
     if (u.state !== "queue") {
       u.state = "queue";
       u.queueSince = Date.now();
       if (!this.queue.includes(userId)) this.queue.push(userId);
-      this.emitTo(userId, { type: "queue_joined", since: u.queueSince, filter });
-      // Nobody else in the line? Fall back to the scripted demo partner so the
-      // primary button can never dead-end into an infinite spinner.
-      this.armFallback(u);
+      this.emitTo(userId, { type: "queue_joined", since: u.queueSince });
     }
     this.drain();
-  }
-
-  private demoFallbacks = new Map<string, ReturnType<typeof setTimeout>>();
-
-  private clearFallback(u: User): void {
-    const t = this.demoFallbacks.get(u.id);
-    if (t) {
-      clearTimeout(t);
-      this.demoFallbacks.delete(u.id);
-    }
-  }
-
-  private armFallback(u: User): void {
-    this.clearFallback(u);
-    const ms = Number(process.env.DEMO_FALLBACK_MS ?? 4000);
-    const handle = setTimeout(() => {
-      this.demoFallbacks.delete(u.id);
-      // Re-check: a real student may have arrived, or the student may have left.
-      if (u.state !== "queue" || u.partnerId) return;
-      if (this.queue.length >= 2) return; // drain() will pair them properly
-      this.demoMatch(u.id);
-    }, Number.isFinite(ms) && ms > 0 ? ms : 4000);
-    if (typeof handle.unref === "function") handle.unref();
-    this.demoFallbacks.set(u.id, handle);
   }
 
   cancelQueue(userId: string): void {
     const u = this.users.get(userId);
     if (!u || u.state !== "queue") return;
     this.queue = this.queue.filter((id) => id !== userId);
-    this.clearFallback(u);
     u.state = "lobby";
     u.queueSince = 0;
     this.emitTo(userId, { type: "queue_cancelled" });
     this.broadcastPresence();
   }
 
-  setFilter(userId: string, filter: FilterMode): void {
-    const u = this.users.get(userId);
-    if (!u) return;
-    u.filter = filter;
-    this.emitTo(userId, { type: "filter_set", filter });
-    if (u.state === "queue") {
-      // A tighter filter may invalidate the current position — re-run the queue.
-      this.drain();
-    }
-  }
-
-  setShare(userId: string, share: boolean): void {
-    const u = this.users.get(userId);
-    if (!u) return;
-    u.share = share;
-    this.emitTo(userId, { type: "share_set", share });
-  }
-
   private compatible(a: User, b: User): boolean {
-    if (a.blocked.has(b.rollHash) || b.blocked.has(a.rollHash)) return false;
-    if (a.filter === "session" || b.filter === "session") return a.session === b.session;
-    if (a.filter === "faculty" || b.filter === "faculty") return a.faculty === b.faculty;
-    return true;
+    return !a.blocked.has(b.id) && !b.blocked.has(a.id);
   }
 
   /** FIFO pairing: earliest possible compatible pair, repeat-pair avoidance. */
   private drain(): void {
     for (let guard = 0; guard < 64; guard++) {
-      this.queue = this.queue.filter((id) => this.users.get(id)?.state === "queue");
+      this.queue = this.queue.filter((id) => {
+        const user = this.users.get(id);
+        return user?.state === "queue" || (user?.state === "chat" && user.demoWaiting);
+      });
       if (this.queue.length < 2) break;
 
       let pi = -1;
@@ -535,7 +728,15 @@ class Relay {
         for (let j = i + 1; j < this.queue.length; j++) {
           const a = this.users.get(this.queue[i]);
           const b = this.users.get(this.queue[j]);
-          if (!a || !b || !this.compatible(a, b)) continue;
+          if (
+            !a ||
+            !b ||
+            !this.isConnected(a.id) ||
+            !this.isConnected(b.id) ||
+            !this.compatible(a, b)
+          ) {
+            continue;
+          }
           const recentlyPaired =
             (a.lastPartner === b.id && now - a.lastPartnerAt < 45000) ||
             (b.lastPartner === a.id && now - b.lastPartnerAt < 45000);
@@ -573,9 +774,10 @@ class Relay {
       const b = this.users.get(bId);
       if (a && b) this.pair(a, b);
     }
-    // Nobody was eligible this pass — re-arm so a 6s repeat-pair penalty or a
-    // late-arriving filter match never leaves the queue stalled.
-    if (this.queue.length >= 2) this.scheduleDrain(6500);
+    // Re-arm the queue so a repeat-pair penalty cannot leave participants stalled.
+    if (this.queue.filter((userId) => this.isConnected(userId)).length >= 2) {
+      this.scheduleDrain(6500);
+    }
     this.broadcastPresence();
   }
 
@@ -591,6 +793,16 @@ class Relay {
   }
 
   private pair(a: User, b: User): void {
+    this.cancelPendingInvite(a.id);
+    this.cancelPendingInvite(b.id);
+    const switchingFromDemo = new Set(
+      [a, b].filter((u) => u.demoWaiting && u.state === "chat"),
+    );
+    for (const user of switchingFromDemo) {
+      this.release(user, "switched");
+      user.demoWaiting = false;
+    }
+
     const roomId = randomBytes(6).toString("hex");
     const room: Room = { id: roomId, a: a.id, b: b.id, messages: [], startedAt: Date.now() };
     this.rooms.set(roomId, room);
@@ -607,8 +819,7 @@ class Relay {
       u.partnerId = p.id;
       u.lastPartner = p.id;
       u.lastPartnerAt = stamp;
-      u.queueSince = 0;
-      this.clearFallback(u);
+      if (!switchingFromDemo.has(u)) u.queueSince = 0;
       this.emitTo(u.id, {
         type: "matched",
         roomId,
@@ -620,9 +831,15 @@ class Relay {
         type: "system",
         text:
           isDemo && u === human
-            ? "Demo partner joined. It uses saved matching replies and isn't a real student."
+            ? "Demo partner joined. It uses saved matching replies and isn't a real participant."
             : "Partner connected — the line is open.",
       });
+      if (switchingFromDemo.has(u)) {
+        this.emitTo(u.id, {
+          type: "toast",
+          message: "A real person is ready — connecting you now…",
+        });
+      }
     }
 
     if (isDemo && bot) this.botSay(bot, human);
@@ -649,6 +866,10 @@ class Relay {
 
     const trimmed = text.replace(/\s+$/, "").slice(0, 500);
     if (!trimmed) return;
+    if (containsProfanity(trimmed)) {
+      this.emitTo(u.id, { type: "error", message: MESSAGE_MODERATION_WARNING });
+      return;
+    }
 
     const entry: ChatEntry = {
       id: randomBytes(5).toString("hex"),
@@ -709,16 +930,19 @@ class Relay {
     const u = this.users.get(userId);
     if (!u) return;
     const wasDemo = Boolean(u.partnerId && this.users.get(u.partnerId)?.isBot);
+    const wasWaiting = u.demoWaiting;
+    const queueSince = u.queueSince;
     if (u.state === "chat") this.release(u, "skipped");
-    if (wasDemo) {
-      // A test partner is not a real queue — drop back to the lobby instead of
-      // putting the student into a line nobody else is in.
-      u.state = "lobby";
-      this.emitTo(u.id, { type: "state", state: "lobby" });
-      this.broadcastPresence();
+    if (wasDemo && wasWaiting) {
+      u.demoWaiting = false;
+      u.state = "queue";
+      u.queueSince = queueSince || Date.now();
+      if (!this.queue.includes(userId)) this.queue.push(userId);
+      this.emitTo(userId, { type: "queue_joined", since: u.queueSince });
+      this.drain();
       return;
     }
-    this.enqueue(userId, u.filter);
+    this.enqueue(userId);
   }
 
   /**
@@ -728,21 +952,24 @@ class Relay {
   demoMatch(userId: string): void {
     const u = this.users.get(userId);
     if (!u || u.state === "chat") return;
-    this.queue = this.queue.filter((id) => id !== userId);
-    this.clearFallback(u);
+    const wasWaiting = u.state === "queue" && this.queue.includes(userId);
+    if (wasWaiting) {
+      u.demoWaiting = true;
+    } else {
+      this.queue = this.queue.filter((id) => id !== userId);
+      u.demoWaiting = false;
+    }
 
     const anonId = String(Math.floor(1000 + Math.random() * 9000));
     const bot: User = {
       id: `bot-${randomBytes(6).toString("hex")}`,
       token: "",
-      rollHash: "demo-partner",
-      faculty: "00",
-      session: "00",
       alias: `Demo Partner #${anonId}`,
       anonId,
+      note: "",
+      hasPledged: false,
       state: "lobby",
-      filter: "any",
-      share: false,
+      demoWaiting: false,
       roomId: null,
       partnerId: null,
       lastPartner: null,
@@ -822,6 +1049,11 @@ class Relay {
   endChat(userId: string): void {
     const u = this.users.get(userId);
     if (!u) return;
+    if (u.demoWaiting) {
+      this.queue = this.queue.filter((id) => id !== userId);
+      u.demoWaiting = false;
+      u.queueSince = 0;
+    }
     if (u.state === "chat") this.release(u, "ended");
     u.state = "lobby";
     this.emitTo(userId, { type: "state", state: "lobby" });
@@ -833,8 +1065,13 @@ class Relay {
     if (!u) return;
     const ctx = this.roomOf(u);
 
+    if (u.demoWaiting) {
+      this.queue = this.queue.filter((id) => id !== userId);
+      u.demoWaiting = false;
+      u.queueSince = 0;
+    }
     if (ctx) {
-      u.blocked.add(ctx.partner.rollHash);
+      u.blocked.add(ctx.partner.id);
       this.release(u, "blocked");
     }
     u.state = "lobby";
@@ -888,7 +1125,11 @@ class Relay {
   private offline(userId: string): void {
     const u = this.users.get(userId);
     if (!u) return;
-    if (this.listeners.has(userId)) return;
+    if (this.isConnected(userId)) {
+      if (u.offlineTimer) clearTimeout(u.offlineTimer);
+      u.offlineTimer = null;
+      return;
+    }
     this.removeUser(u, "disconnected");
   }
 
@@ -901,24 +1142,35 @@ class Relay {
 
   private removeUser(u: User, reason: string): void {
     const userId = u.id;
+    this.cancelPendingInvite(userId);
     this.releaseTransport(userId);
     this.queue = this.queue.filter((id) => id !== userId);
-    this.clearFallback(u);
+    u.demoWaiting = false;
     if (u.state === "chat") this.release(u, reason);
     if (u.typingTimer) clearTimeout(u.typingTimer);
     if (u.offlineTimer) clearTimeout(u.offlineTimer);
     this.users.delete(u.id);
     this.byToken.delete(u.token);
     this.listeners.delete(userId);
+    this.pollSessions.delete(userId);
     this.releaseTransport(userId);
     this.broadcastPresence();
   }
 
   heartbeat(): void {
     const now = Date.now();
+    let presenceChanged = false;
+    for (const [userId, polledAt] of this.pollSessions) {
+      if (now - polledAt > 35_000) {
+        this.pollSessions.delete(userId);
+        presenceChanged = true;
+      }
+    }
+    if (presenceChanged) this.broadcastPresence();
+
     for (const u of [...this.users.values()]) {
       if (u.isBot) continue; // bots are cleaned up with their room
-      if (this.listeners.has(u.id)) continue;
+      if (this.isConnected(u.id)) continue;
       if (u.offlineTimer) continue;
       if (now - u.createdAt > 60_000) this.offline(u.id);
     }

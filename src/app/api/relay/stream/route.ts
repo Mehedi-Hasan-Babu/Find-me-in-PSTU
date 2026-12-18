@@ -2,9 +2,10 @@ import { relay } from "@/lib/relay";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+export const maxDuration = 300;
 
 /**
- * Server-Sent Events uplink. One long-lived connection per verified student
+ * Server-Sent Events uplink. One long-lived connection per anonymous guest
  * carries presence, matchmaking, typing cues, messages and read receipts.
  */
 export async function GET(req: Request) {

@@ -12,7 +12,7 @@
 export const BRAND_NAME = "Find me in PSTU";
 export const BRAND_HIGHLIGHT = "in PSTU";
 
-export const BRAND_TITLE = "Find me in PSTU — anonymous chat for PSTU students";
+export const BRAND_TITLE = "Find me in PSTU — anonymous chat";
 
 export const BRAND_DESCRIPTION =
-  "Roll-number verified, fully anonymous 1-on-1 chat for Patuakhali Science and Technology University students. No profiles, no names, no history.";
+  "Anonymous 1-on-1 chat. No roll number, profiles, names, or saved chat history.";

@@ -2,7 +2,7 @@ import { BRAND_HIGHLIGHT, BRAND_NAME } from "@/lib/brand";
 
 /**
  * The wordmark. Everything before the highlighted phrase stays in ink, the
- * phrase itself is picked out in the accent green.
+ * phrase itself uses the logo blue.
  */
 export function Wordmark({ className = "" }: { className?: string }) {
   const i = BRAND_HIGHLIGHT ? BRAND_NAME.lastIndexOf(BRAND_HIGHLIGHT) : -1;
@@ -11,7 +11,7 @@ export function Wordmark({ className = "" }: { className?: string }) {
 
   return (
     <span className={`font-display font-semibold tracking-[-0.015em] ${className}`}>
-      {head} {tail && <span className="text-accent">{tail}</span>}
+      {head} {tail && <span style={{ color: "var(--c-brand)" }}>{tail}</span>}
     </span>
   );
 }

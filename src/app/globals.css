@@ -10,6 +10,7 @@
   --color-muted: var(--c-muted);
   --color-faint: var(--c-faint);
   --color-accent: var(--c-accent);
+  --color-brand: var(--c-brand);
   --color-onaccent: var(--c-onaccent);
   --color-tick: var(--c-tick);
   --color-out: var(--c-out);
@@ -22,6 +23,7 @@
 
 /* ── WhatsApp-inspired theme: light blue + white, green as the accent ── */
 :root {
+  --c-brand: #0aa8ff;
   --c-bg: #e7f0fa;
   --c-card: #ffffff;
   --c-raised: #f2f7fd;
@@ -40,6 +42,7 @@
 }
 
 html[data-theme="dark"] {
+  --c-brand: #0aa8ff;
   --c-bg: #0b141a;
   --c-card: #111b21;
   --c-raised: #182229;

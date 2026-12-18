@@ -3,20 +3,20 @@
 import Link from "next/link";
 import { ArrowDown, ArrowRight, Check, GraduationCap, MessageCircle, ShieldCheck } from "lucide-react";
 import { Header } from "@/components/Header";
-import { usePresence, useRelay } from "@/lib/useRelay";
+import { usePresence } from "@/lib/useRelay";
 
 const steps = [
   {
     number: "01",
     icon: GraduationCap,
-    title: "Verify you're at PSTU",
-    description: "Confirm your faculty and roll. Your roll number is never shown to a match.",
+    title: "Enter anonymously",
+    description: "No roll number, faculty selection, or account is required.",
   },
   {
     number: "02",
     icon: MessageCircle,
     title: "Meet one person",
-    description: "Get paired one-to-one with another verified student. Share details only if you choose.",
+    description: "Get paired one-to-one with another anonymous participant.",
   },
   {
     number: "03",
@@ -27,14 +27,15 @@ const steps = [
 ];
 
 export default function IntroPage() {
-  const relay = useRelay();
-  const presence = usePresence(!relay.state.token);
-  const online = relay.state.token ? relay.state.counts.online : presence.online;
-  const signedIn = Boolean(relay.state.token);
+  const presence = usePresence(true);
 
   return (
     <>
-      <Header online={online} />
+      <Header
+        online={presence.online}
+        searching={presence.searching}
+        chatting={presence.chatting}
+      />
 
       <main className="mx-auto max-w-6xl px-4 pb-14 sm:px-6 lg:px-8">
         <section
@@ -44,9 +45,9 @@ export default function IntroPage() {
           <div>
             <div className="inline-flex items-center gap-2 rounded-full border border-line bg-card px-3 py-1.5 text-[12px] font-medium text-muted shadow-sm">
               <GraduationCap size={15} className="text-accent" aria-hidden="true" />
-              Made for PSTU students
+              Anonymous chat · No roll required
               <span className="h-1 w-1 rounded-full bg-line" aria-hidden="true" />
-              Roll verified
+              No sign-up
             </div>
 
             <h1
@@ -61,16 +62,16 @@ export default function IntroPage() {
               কথা বলুন স্বচ্ছন্দে, পরিচয় থাকুক গোপনে।
             </p>
             <p className="mt-3 max-w-xl text-[15.5px] leading-7 text-muted sm:text-[16px]">
-              A random one-to-one conversation with another verified PSTU student. No public profiles
-              and no saved chat history—just a conversation while you&apos;re here.
+              A random one-to-one conversation with another person. No public profiles and no saved
+              chat history—just a conversation while you&apos;re here.
             </p>
 
             <div className="mt-8 flex flex-wrap items-center gap-3">
               <Link
-                href={signedIn ? "/chat" : "/auth"}
+                href="/chat"
                 className="btn btn-primary gap-2 px-6 py-3 text-[14px]"
               >
-                {signedIn ? "Go to your chat" : "Start a conversation"}
+                Start a conversation
                 <ArrowRight size={16} aria-hidden="true" />
               </Link>
               <a
@@ -125,7 +126,7 @@ export default function IntroPage() {
               >
                 <div className="flex items-center gap-2.5">
                   <span className="avatar h-8 w-8 text-[11px]" aria-hidden="true">M</span>
-                  <span className="text-[11px] font-medium text-muted">Mangrove · PSTU student</span>
+                  <span className="text-[11px] font-medium text-muted">Mangrove · anonymous</span>
                 </div>
                 <div className="max-w-[85%] self-start rounded-2xl rounded-tl-md border border-line bg-card px-4 py-3 text-[13px] leading-5 shadow-sm">
                   Hey! What&apos;s campus like this week?
@@ -183,8 +184,8 @@ export default function IntroPage() {
 
           <p className="mt-5 flex items-start gap-2 border-b border-line pb-8 text-[12px] leading-5 text-faint">
             <ShieldCheck size={15} className="mt-0.5 flex-none text-accent" aria-hidden="true" />
-            Your roll is used to verify eligibility and is never shown to your match. Chat messages
-            are held only for the active conversation.
+            No roll number or faculty details are collected. Chat messages are held only for the
+            active conversation.
           </p>
         </section>
       </main>

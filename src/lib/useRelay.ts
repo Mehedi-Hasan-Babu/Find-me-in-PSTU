@@ -3,28 +3,16 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 export type Phase = "auth" | "lobby" | "queue" | "chat";
-export type FilterMode = "any" | "faculty" | "session";
 
 export interface You {
   alias: string;
   anonId: string;
-  faculty: string;
-  session: string;
-  programme?: string | null;
-  facultyAbbr?: string;
-  facultyName?: string;
-  sessionLabel?: string;
-  programmeLabel?: string | null;
 }
 
 export interface Partner {
   alias: string;
   anonId: string;
-  shared?: boolean;
   isDemo?: boolean;
-  faculty?: string;
-  session?: string;
-  programme?: string;
 }
 
 export interface Msg {
@@ -42,6 +30,26 @@ export interface Counts {
   chatting: number;
 }
 
+export interface DirectoryUser {
+  id: string;
+  alias: string;
+  note: string;
+  state: Exclude<Phase, "auth">;
+}
+
+export interface IncomingInvite {
+  id: string;
+  fromId: string;
+  alias: string;
+  note: string;
+}
+
+export interface OutgoingInvite {
+  id: string;
+  targetId: string;
+  alias: string;
+}
+
 export interface Notice {
   title: string;
   body: string;
@@ -55,13 +63,19 @@ export interface State {
   messages: Msg[];
   typing: boolean;
   counts: Counts;
-  filter: FilterMode;
-  share: boolean;
   queueSince: number | null;
+  demoOfferVisible: boolean;
+  demoOfferDismissed: boolean;
+  partnerLeft: string | null;
+  toast: string | null;
   notice: Notice | null;
   error: string | null;
   connected: boolean;
   roomId: string | null;
+  note: string;
+  directory: DirectoryUser[];
+  incomingInvite: IncomingInvite | null;
+  outgoingInvite: OutgoingInvite | null;
 }
 
 const EMPTY: State = {
@@ -72,22 +86,44 @@ const EMPTY: State = {
   messages: [],
   typing: false,
   counts: { online: 0, searching: 0, chatting: 0 },
-  filter: "any",
-  share: false,
   queueSince: null,
+  demoOfferVisible: false,
+  demoOfferDismissed: false,
+  partnerLeft: null,
+  toast: null,
   notice: null,
   error: null,
   // Optimistic: the buttons must not be greyed out during the first handshake.
   connected: true,
   roomId: null,
+  note: "",
+  directory: [],
+  incomingInvite: null,
+  outgoingInvite: null,
 };
 
 type Action =
   | { type: "restore"; token: string; you: You }
   | { type: "auth"; token: string; you: You }
-  | { type: "hello"; you: You; counts: Counts; partner?: Partner; messages?: Msg[]; roomId?: string; queueSince?: number | null }
+  | {
+      type: "hello";
+      you: You;
+      counts: Counts;
+      partner?: Partner;
+      messages?: Msg[];
+      roomId?: string;
+      queueSince?: number | null;
+      note?: string;
+      users?: DirectoryUser[];
+      incomingInvite?: IncomingInvite;
+      outgoingInvite?: OutgoingInvite;
+    }
   | { type: "presence"; counts: Counts }
-  | { type: "queue_joined"; since: number; filter: FilterMode }
+  | { type: "directory"; users: DirectoryUser[] }
+  | { type: "note"; note: string }
+  | { type: "queue_joined"; since: number }
+  | { type: "demo_offer" }
+  | { type: "dismiss_demo_offer" }
   | { type: "queue_cancelled" }
   | { type: "matched"; partner: Partner; roomId: string; you: You | null }
   | { type: "system"; text: string }
@@ -96,13 +132,17 @@ type Action =
   | { type: "read" }
   | { type: "typing"; on: boolean }
   | { type: "partner_left"; text: string }
+  | { type: "dismiss_partner_left" }
   | { type: "chat_ended" }
   | { type: "state"; state: Phase }
   | { type: "notice"; title: string; body: string }
   | { type: "dismiss_notice" }
+  | { type: "toast"; message: string }
+  | { type: "dismiss_toast" }
+  | { type: "invite_sent"; invite: OutgoingInvite }
+  | { type: "invite_received"; invite: IncomingInvite }
+  | { type: "invite_cleared"; message?: string }
   | { type: "error"; message: string | null }
-  | { type: "filter"; filter: FilterMode }
-  | { type: "share"; share: boolean }
   | { type: "connected"; on: boolean }
   | { type: "logout" };
 
@@ -127,34 +167,71 @@ function reducer(state: State, action: Action): State {
         connected: state.connected,
       };
     case "hello": {
-      // The server's `you` payload is compact; keep the display labels we
-      // already resolved on the auth exchange.
       const merged: You = state.you ? { ...state.you, ...action.you } : action.you;
+      const keepEndedChat =
+        state.phase === "chat" && Boolean(state.partner) && !action.partner && !action.queueSince;
       const next: State = {
         ...state,
         you: merged,
-        filter: (action.you as You & { filter?: FilterMode }).filter ?? state.filter,
-        share: (action.you as You & { share?: boolean }).share ?? state.share,
         counts: action.counts,
-        partner: action.partner ?? null,
-        messages: action.messages ?? [],
-        roomId: action.roomId ?? null,
+        partner: action.partner ?? (keepEndedChat ? state.partner : null),
+        messages: action.messages ?? (keepEndedChat ? state.messages : []),
+        roomId: action.roomId ?? (keepEndedChat ? state.roomId : null),
+        note: action.note ?? state.note,
+        directory: action.users ?? [],
+        incomingInvite: action.incomingInvite ?? null,
+        outgoingInvite: action.outgoingInvite ?? null,
         connected: true,
         error: null,
+        demoOfferVisible: false,
+        partnerLeft: keepEndedChat
+          ? state.partnerLeft ?? "Your partner left the chat."
+          : null,
       };
       if (action.partner) next.phase = "chat";
       else if (action.queueSince) {
         next.phase = "queue";
         next.queueSince = action.queueSince;
+        next.demoOfferDismissed = false;
+      } else if (keepEndedChat) {
+        next.phase = "chat";
       } else next.phase = "lobby";
       return next;
     }
     case "presence":
       return { ...state, counts: action.counts };
+    case "directory":
+      return { ...state, directory: action.users };
+    case "note":
+      return { ...state, note: action.note };
     case "queue_joined":
-      return { ...state, phase: "queue", queueSince: action.since, filter: action.filter, error: null };
+      return {
+        ...state,
+        phase: "queue",
+        queueSince: action.since,
+        partner: null,
+        roomId: null,
+        messages: [],
+        typing: false,
+        demoOfferVisible: false,
+        demoOfferDismissed: false,
+        partnerLeft: null,
+        error: null,
+      };
+    case "demo_offer":
+      return state.phase === "queue" && !state.demoOfferDismissed
+        ? { ...state, demoOfferVisible: true }
+        : state;
+    case "dismiss_demo_offer":
+      return { ...state, demoOfferVisible: false, demoOfferDismissed: true };
     case "queue_cancelled":
-      return { ...state, phase: "lobby", queueSince: null };
+      return {
+        ...state,
+        phase: "lobby",
+        queueSince: null,
+        demoOfferVisible: false,
+        demoOfferDismissed: false,
+      };
     case "matched":
       return {
         ...state,
@@ -165,6 +242,12 @@ function reducer(state: State, action: Action): State {
         typing: false,
         messages: [],
         error: null,
+        demoOfferVisible: false,
+        demoOfferDismissed: false,
+        partnerLeft: null,
+        toast: null,
+        incomingInvite: null,
+        outgoingInvite: null,
       };
     case "system": {
       const entry = sysEntry(action.text);
@@ -199,14 +282,15 @@ function reducer(state: State, action: Action): State {
     case "partner_left":
       return {
         ...state,
-        phase: "lobby",
-        partner: null,
-        roomId: null,
         typing: false,
-        messages: [],
-        notice: { title: "Partner disconnected", body: action.text },
+        demoOfferVisible: false,
+        demoOfferDismissed: false,
+        partnerLeft: action.text,
+        toast: null,
+        incomingInvite: null,
+        outgoingInvite: null,
       };
-    case "chat_ended":
+    case "dismiss_partner_left":
       return {
         ...state,
         phase: "lobby",
@@ -214,6 +298,24 @@ function reducer(state: State, action: Action): State {
         roomId: null,
         typing: false,
         messages: [],
+        queueSince: null,
+        partnerLeft: null,
+      };
+    case "chat_ended":
+      return {
+        ...state,
+        phase: "lobby",
+        partner: null,
+        roomId: null,
+        queueSince: null,
+        typing: false,
+        messages: [],
+        demoOfferVisible: false,
+        demoOfferDismissed: false,
+        partnerLeft: null,
+        toast: null,
+        incomingInvite: null,
+        outgoingInvite: null,
       };
     case "state":
       return { ...state, phase: action.state, queueSince: action.state === "queue" ? state.queueSince : null };
@@ -221,12 +323,23 @@ function reducer(state: State, action: Action): State {
       return { ...state, notice: { title: action.title, body: action.body } };
     case "dismiss_notice":
       return { ...state, notice: null };
+    case "toast":
+      return { ...state, toast: action.message };
+    case "dismiss_toast":
+      return { ...state, toast: null };
+    case "invite_sent":
+      return { ...state, outgoingInvite: action.invite, error: null };
+    case "invite_received":
+      return { ...state, incomingInvite: action.invite, error: null };
+    case "invite_cleared":
+      return {
+        ...state,
+        incomingInvite: null,
+        outgoingInvite: null,
+        toast: action.message ?? state.toast,
+      };
     case "error":
       return { ...state, error: action.message };
-    case "filter":
-      return { ...state, filter: action.filter };
-    case "share":
-      return { ...state, share: action.share };
     case "connected":
       return { ...state, connected: action.on };
     case "logout":
@@ -241,12 +354,12 @@ const KEY_YOU = "pstu.you";
 
 export function useRelay() {
   const [state, dispatch] = useReducer(reducer, EMPTY);
+  const [restored, setRestored] = useState(false);
   const tokenRef = useRef<string | null>(null);
   const esRef = useRef<EventSource | null>(null);
   const typingClear = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTypingPost = useRef(0);
   const readPending = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const filterRef = useRef<FilterMode>("any");
   const [streamNonce, setStreamNonce] = useState(0);
   const reconnect = useCallback(() => setStreamNonce((n) => n + 1), []);
   /** Which uplink is carrying events: native SSE, or the long-poll fallback. */
@@ -254,12 +367,21 @@ export function useRelay() {
   const countsRef = useRef<Counts>({ online: 0, searching: 0, chatting: 0 });
 
   useEffect(() => {
-    filterRef.current = state.filter;
-  }, [state.filter]);
-
-  useEffect(() => {
     countsRef.current = state.counts;
   }, [state.counts]);
+
+  useEffect(() => {
+    if (state.phase !== "queue" || !state.queueSince || state.demoOfferDismissed) return;
+    const remaining = Math.max(0, 5000 - (Date.now() - state.queueSince));
+    const timer = window.setTimeout(() => dispatch({ type: "demo_offer" }), remaining);
+    return () => window.clearTimeout(timer);
+  }, [state.phase, state.queueSince, state.demoOfferDismissed]);
+
+  useEffect(() => {
+    if (!state.toast) return;
+    const timer = window.setTimeout(() => dispatch({ type: "dismiss_toast" }), 3200);
+    return () => window.clearTimeout(timer);
+  }, [state.toast]);
 
   useEffect(() => {
     tokenRef.current = state.token;
@@ -283,7 +405,11 @@ export function useRelay() {
             sessionStorage.removeItem(KEY_YOU);
           } catch { /* ignore */ }
           dispatch({ type: "logout" });
-          dispatch({ type: "notice", title: "Session expired", body: String(data.error ?? "Please authenticate again.") });
+          dispatch({
+            type: "notice",
+            title: "Session restarted",
+            body: "Your previous in-memory chat session ended. A new anonymous session is starting.",
+          });
         } else if (data.error) {
           dispatch({ type: "error", message: String(data.error) });
         }
@@ -311,16 +437,25 @@ export function useRelay() {
             messages: evt.messages as Msg[] | undefined,
             roomId: evt.roomId as string | undefined,
             queueSince: (evt.queueSince as number | null) ?? null,
+            note: String(evt.note ?? ""),
+            users: (evt.users as DirectoryUser[]) ?? [],
+            incomingInvite: evt.incomingInvite as IncomingInvite | undefined,
+            outgoingInvite: evt.outgoingInvite as OutgoingInvite | undefined,
           });
           break;
         case "presence":
           dispatch({ type: "presence", counts: evt as unknown as Counts });
           break;
+        case "directory":
+          dispatch({ type: "directory", users: (evt.users as DirectoryUser[]) ?? [] });
+          break;
+        case "note_updated":
+          dispatch({ type: "note", note: String(evt.note ?? "") });
+          break;
         case "queue_joined":
           dispatch({
             type: "queue_joined",
             since: (evt.since as number) ?? Date.now(),
-            filter: (evt.filter as FilterMode) ?? "any",
           });
           break;
         case "queue_cancelled":
@@ -371,11 +506,6 @@ export function useRelay() {
         }
         case "partner_left": {
           dispatch({ type: "partner_left", text: String(evt.text ?? "Your partner left the chat.") });
-          // Omegle-style: fall straight back into the line so waits stay near zero.
-          const f = filterRef.current;
-          window.setTimeout(() => {
-            if (tokenRef.current) void post({ type: "queue", filter: f });
-          }, 550);
           break;
         }
         case "chat_ended":
@@ -387,11 +517,29 @@ export function useRelay() {
         case "notice":
           dispatch({ type: "notice", title: String(evt.title ?? ""), body: String(evt.body ?? "") });
           break;
-        case "filter_set":
-          dispatch({ type: "filter", filter: evt.filter as FilterMode });
+        case "toast":
+          dispatch({ type: "toast", message: String(evt.message ?? "") });
           break;
-        case "share_set":
-          dispatch({ type: "share", share: Boolean(evt.share) });
+        case "invite_sent":
+          dispatch({ type: "invite_sent", invite: evt.invite as OutgoingInvite });
+          break;
+        case "invite_received":
+          dispatch({ type: "invite_received", invite: evt.invite as IncomingInvite });
+          break;
+        case "invite_declined":
+          dispatch({ type: "invite_cleared", message: "Your chat invite was declined." });
+          break;
+        case "invite_unavailable":
+          dispatch({ type: "invite_cleared", message: "That person is no longer available." });
+          break;
+        case "invite_expired":
+          dispatch({ type: "invite_cleared", message: "Your chat invite expired." });
+          break;
+        case "invite_cancelled":
+          dispatch({ type: "invite_cleared", message: "The chat invite was cancelled." });
+          break;
+        case "invite_resolved":
+          dispatch({ type: "invite_cleared" });
           break;
         case "error":
           dispatch({ type: "error", message: String(evt.message ?? "Relay error.") });
@@ -469,12 +617,25 @@ export function useRelay() {
     let alive = true;
     let delay = 0;
     let first = true;
-    const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+    let sleepTimer: number | null = null;
+    let resolveSleep: (() => void) | null = null;
+    let pollController: AbortController | null = null;
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        resolveSleep = resolve;
+        sleepTimer = window.setTimeout(() => {
+          sleepTimer = null;
+          resolveSleep = null;
+          resolve();
+        }, ms);
+      });
 
     void (async () => {
       while (alive) {
         if (delay) await sleep(delay);
         if (!alive) return;
+        const controller = new AbortController();
+        pollController = controller;
         try {
           const res = await fetch("/api/relay", {
             method: "POST",
@@ -486,6 +647,7 @@ export function useRelay() {
             // happened while a stalled stream was blind is recovered at once.
             body: JSON.stringify({ type: "poll", timeout: 20000, sync: first }),
             cache: "no-store",
+            signal: controller.signal,
           });
           if (res.status === 401) {
             try {
@@ -497,8 +659,8 @@ export function useRelay() {
             dispatch({ type: "logout" });
             dispatch({
               type: "notice",
-              title: "Session expired",
-              body: "Please authenticate again.",
+              title: "Session restarted",
+              body: "Your previous in-memory chat session ended. A new anonymous session is starting.",
             });
             return;
           }
@@ -513,12 +675,19 @@ export function useRelay() {
           if (!alive) return;
           dispatch({ type: "connected", on: false });
           delay = 3000;
+        } finally {
+          if (pollController === controller) pollController = null;
         }
       }
     })();
 
     return () => {
       alive = false;
+      if (sleepTimer !== null) window.clearTimeout(sleepTimer);
+      sleepTimer = null;
+      resolveSleep?.();
+      resolveSleep = null;
+      pollController?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.token, transport, handleEvent]);
@@ -532,61 +701,48 @@ export function useRelay() {
         dispatch({ type: "restore", token, you: JSON.parse(raw) as You });
       }
     } catch { /* ignore */ }
+    const timer = window.setTimeout(() => setRestored(true), 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   /* ── actions ────────────────────────────────────────────────────────── */
-  const authenticate = useCallback(
-    async (input: { roll: string; faculty: string; programme?: string | null }) => {
-      const data = await (async () => {
-        try {
-          const res = await fetch("/api/relay", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ type: "auth", ...input }),
-            cache: "no-store",
-          });
-          const j = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw Object.assign(new Error(String(j.error ?? "Verification failed.")), { field: j.field });
-          return j;
-        } catch (e) {
-          throw e;
-        }
-      })();
+  const startGuest = useCallback(async () => {
+    const res = await fetch("/api/relay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "guest" }),
+      cache: "no-store",
+    });
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) throw new Error(String(data.error ?? "Could not start an anonymous session."));
 
-      const token = String(data.token);
-      const you = data.you as You;
-      try {
-        sessionStorage.setItem(KEY_TOKEN, token);
-        sessionStorage.setItem(KEY_YOU, JSON.stringify(you));
-      } catch { /* ignore */ }
-      dispatch({ type: "auth", token, you });
-      return { token, you, warning: (data.warning as string | null) ?? null };
-    },
-    [],
-  );
+    const token = String(data.token);
+    const you = data.you as You;
+    try {
+      sessionStorage.setItem(KEY_TOKEN, token);
+      sessionStorage.setItem(KEY_YOU, JSON.stringify(you));
+    } catch { /* ignore */ }
+    dispatch({ type: "auth", token, you });
+    return { token, you };
+  }, []);
 
-  const findChat = useCallback(() => post({ type: "queue", filter: state.filter }), [post, state.filter]);
+  const findChat = useCallback(() => post({ type: "queue" }), [post]);
   const cancelQueue = useCallback(() => post({ type: "cancel_queue" }), [post]);
   const demo = useCallback(() => post({ type: "demo" }), [post]);
+  const pledge = useCallback(() => post({ type: "pledge" }), [post]);
+  const setNote = useCallback((note: string) => post({ type: "note", note }), [post]);
+  const inviteUser = useCallback((targetId: string) => post({ type: "invite", targetId }), [post]);
+  const respondInvite = useCallback(
+    (inviteId: string, accept: boolean) => post({ type: "respond_invite", inviteId, accept }),
+    [post],
+  );
+  const cancelInvite = useCallback(
+    (inviteId: string) => post({ type: "cancel_invite", inviteId }),
+    [post],
+  );
   const skip = useCallback(() => post({ type: "next" }), [post]);
   const endChat = useCallback(() => post({ type: "end" }), [post]);
   const blockPartner = useCallback(() => post({ type: "block" }), [post]);
-
-  const setFilter = useCallback(
-    (filter: FilterMode) => {
-      dispatch({ type: "filter", filter });
-      post({ type: "filter", filter });
-    },
-    [post],
-  );
-
-  const setShare = useCallback(
-    (share: boolean) => {
-      dispatch({ type: "share", share });
-      post({ type: "share", share });
-    },
-    [post],
-  );
 
   const send = useCallback(
     (text: string) => {
@@ -606,6 +762,8 @@ export function useRelay() {
   }, [post]);
 
   const dismissNotice = useCallback(() => dispatch({ type: "dismiss_notice" }), []);
+  const dismissDemoOffer = useCallback(() => dispatch({ type: "dismiss_demo_offer" }), []);
+  const dismissPartnerLeft = useCallback(() => dispatch({ type: "dismiss_partner_left" }), []);
   const clearError = useCallback(() => dispatch({ type: "error", message: null }), []);
 
   const logout = useCallback(async () => {
@@ -620,26 +778,33 @@ export function useRelay() {
   return useMemo(
     () => ({
       state,
-      authenticate,
+      restored,
+      startGuest,
       findChat,
       cancelQueue,
       demo,
+      pledge,
+      setNote,
+      inviteUser,
+      respondInvite,
+      cancelInvite,
       reconnect,
       transport,
       skip,
       endChat,
       blockPartner,
-      setFilter,
-      setShare,
       send,
       pingTyping,
       dismissNotice,
+      dismissDemoOffer,
+      dismissPartnerLeft,
       clearError,
       logout,
     }),
     [
-      state, authenticate, findChat, cancelQueue, demo, reconnect, transport, skip, endChat,
-      blockPartner, setFilter, setShare, send, pingTyping, dismissNotice, clearError, logout,
+      state, restored, startGuest, findChat, cancelQueue, demo, pledge, setNote, inviteUser, respondInvite,
+      cancelInvite, reconnect, transport, skip, endChat, blockPartner, send, pingTyping,
+      dismissNotice, dismissDemoOffer, dismissPartnerLeft, clearError, logout,
     ],
   );
 }
